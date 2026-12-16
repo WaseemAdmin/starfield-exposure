@@ -8,8 +8,9 @@ from common import ApiError, ECOSYSTEMS, version_key
 
 ID_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-LIMIT_PATTERN = re.compile(r"[0-9]+")
+DECIMAL_PATTERN = re.compile(r"[0-9]+")
 GET_OPERATIONS = {"export", "advisory", "deployment", "exposures", "summary"}
+AS_OF_OPERATIONS = {"deployment", "exposures", "summary"}
 
 
 def _invalid():
@@ -150,9 +151,39 @@ def _package_version(item):
     return ecosystem, package
 
 
-def _releases(body):
+def _range(value, ecosystem):
+    _fields(value, ("introduced", "fixed"))
+    introduced, fixed = value["introduced"], value["fixed"]
+    start = None if introduced is None else version_key(introduced, ecosystem)
+    end = None if fixed is None else version_key(fixed, ecosystem)
+    if start is not None and end is not None and start >= end:
+        raise _invalid()
+
+
+def _yanks(body):
     _fields(body, ("day", "package", "version"), ("ecosystem",))
     _package_version(body)
+
+
+def _releases(body):
+    _fields(body, ("day", "package", "version"), ("ecosystem", "requires"))
+    ecosystem, package = _package_version(body)
+    if "requires" not in body:
+        return
+
+    requirements = body["requires"]
+    _array(requirements)
+    if len(requirements) > 10:
+        raise _invalid()
+    names = {package}
+    for requirement in requirements:
+        _fields(requirement, ("package", "range"))
+        name = requirement["package"]
+        _match(name, PACKAGE_PATTERN)
+        if name in names:
+            raise _invalid()
+        names.add(name)
+        _range(requirement["range"], ecosystem)
 
 
 def _advisories(body):
@@ -167,14 +198,7 @@ def _advisories(body):
     if not 1 <= len(ranges) <= 10:
         raise _invalid()
     for affected_range in ranges:
-        _fields(affected_range, ("introduced", "fixed"))
-        introduced = affected_range["introduced"]
-        fixed = affected_range["fixed"]
-        introduced = None if introduced is None else version_key(introduced, ecosystem)
-        fixed = None if fixed is None else version_key(fixed, ecosystem)
-        if introduced is not None and fixed is not None:
-            if introduced >= fixed:
-                raise _invalid()
+        _range(affected_range, ecosystem)
 
 
 def _exploited(body):
@@ -219,7 +243,7 @@ def _freezes(body):
 BODY_VALIDATORS = {
     "tokens": _tokens,
     "releases": _releases,
-    "yanks": _releases,
+    "yanks": _yanks,
     "advisories": _advisories,
     "exploited": _exploited,
     "scans": _scans,
@@ -230,9 +254,9 @@ BODY_VALIDATORS = {
 
 
 def _exposure_query(query):
-    if query.keys() - {"deployment_id", "limit", "after", "ecosystem"}:
+    if query.keys() - {"deployment_id", "limit", "after", "ecosystem", "as_of"}:
         raise _invalid()
-    if any(len(values) != 1 for values in query.values()):
+    if any(len(values) != 1 for name, values in query.items() if name != "as_of"):
         raise _invalid()
     result = {"limit": 100}
     if "ecosystem" in query:
@@ -243,7 +267,7 @@ def _exposure_query(query):
         result["deployment_id"] = deployment_id
     if "limit" in query:
         raw_limit = query["limit"][0]
-        if not LIMIT_PATTERN.fullmatch(raw_limit):
+        if not DECIMAL_PATTERN.fullmatch(raw_limit):
             raise _invalid()
         digits = raw_limit.lstrip("0")
         if not 1 <= len(digits) <= 3:
@@ -264,9 +288,15 @@ def validate(op, raw, query):
     if op == "exposures":
         normalized_query = _exposure_query(query)
     else:
-        if query:
+        allowed = {"as_of"} if op in AS_OF_OPERATIONS else set()
+        if query.keys() - allowed:
             raise _invalid()
         normalized_query = {}
+    if op in AS_OF_OPERATIONS and "as_of" in query:
+        dates = query["as_of"]
+        if len(dates) != 1 or not DECIMAL_PATTERN.fullmatch(dates[0]):
+            raise _invalid()
+        normalized_query["as_of"] = int(dates[0])
     if op in GET_OPERATIONS:
         if raw:
             raise _invalid()

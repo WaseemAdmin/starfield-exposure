@@ -45,15 +45,18 @@ _OPEN = """
 def _release(db, body, day):
     ecosystem = body.get("ecosystem", "plain")
     version = body["version"]
+    requires = body.get("requires", [])
+    # Canonical object keys keep the stored list stable when requests are replayed.
+    encoded = json.dumps(requires, separators=(",", ":"), sort_keys=True)
     inserted = db.execute(
-        """INSERT INTO releases(ecosystem, package, version, day, version_id)
-           VALUES (?, ?, ?, ?, ?)
+        """INSERT INTO releases(ecosystem, package, version, day, version_id, requires)
+           VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(ecosystem, package, version_id) DO NOTHING""",
-        (ecosystem, body["package"], version, str(day), version_id(version, ecosystem)),
+        (ecosystem, body["package"], version, str(day), version_id(version, ecosystem), encoded),
     )
     if not inserted.rowcount:
         raise ApiError(409, "already_released")
-    return {"release": {**body, "ecosystem": ecosystem}}
+    return {"release": {**body, "ecosystem": ecosystem, "requires": requires}}
 
 
 def _yank(db, body, day):
@@ -154,6 +157,63 @@ def _scan(db, ident, packages, day):
     ))
 
 
+def _installed_packages(db, ident):
+    return [dict(row) for row in db.execute(
+        """SELECT ecosystem, package, version FROM packages
+           WHERE deployment_id = ? ORDER BY ecosystem, package""",
+        (ident,),
+    )]
+
+
+def via_for(db, packages):
+    """Map each installed package identity to the top-level names reaching it."""
+    installed = {
+        (package["ecosystem"], package["package"]):
+        version_id(package["version"], package["ecosystem"])
+        for package in packages
+    }
+    if not installed:
+        return {}
+
+    # Join by canonical release identity so scan aliases retain their dependencies.
+    placeholders = ", ".join("(?, ?, ?)" for _ in installed)
+    bindings = [
+        value
+        for (ecosystem, package), key in installed.items()
+        for value in (ecosystem, package, key)
+    ]
+    requirements = db.execute(
+        f"""WITH installed(ecosystem, package, version_id) AS (VALUES {placeholders})
+            SELECT i.ecosystem, i.package, r.requires
+            FROM installed i JOIN releases r USING (ecosystem, package, version_id)
+            WHERE r.requires <> '[]'""",
+        bindings,
+    )
+    edges = {}
+    required = set()
+    for ecosystem, package, encoded in requirements:
+        targets = []
+        for requirement in json.loads(encoded):
+            target = ecosystem, requirement["package"]
+            if target in installed:
+                targets.append(target)
+        edges[ecosystem, package] = targets
+        required.update(targets)
+
+    via = {identity: [] for identity in installed}
+    for root in sorted(installed.keys() - required):
+        pending = [root]
+        visited = set()
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            via[identity].append(root[1])
+            pending.extend(edges.get(identity, ()))
+    return via
+
+
 def _deployment(db, ident):
     result = dict(db.execute(
         "SELECT * FROM deployments WHERE deployment_id = ?", (ident,)
@@ -161,11 +221,7 @@ def _deployment(db, ident):
     result["windows"] = json.loads(result["windows"])
     if result["last_scan_day"] is not None:
         result["last_scan_day"] = int(result["last_scan_day"])
-    result["packages"] = [dict(row) for row in db.execute(
-        """SELECT ecosystem, package, version FROM packages
-           WHERE deployment_id = ? ORDER BY ecosystem, package""",
-        (ident,),
-    )]
+    result["packages"] = _installed_packages(db, ident)
     return {"deployment": result}
 
 
@@ -197,8 +253,13 @@ def _exposures(db, query, team_id, day):
         (*params, limit + 1),
     ).fetchall()
     items = []
+    via_by_deployment = {}
     for row in rows[:limit]:
         item = dict(row)
+        ident = item["deployment_id"]
+        if ident not in via_by_deployment:
+            via_by_deployment[ident] = via_for(db, _installed_packages(db, ident))
+        item["via"] = via_by_deployment[ident][item["ecosystem"], item["package"]]
         item["opened_day"] = int(item["opened_day"])
         item["fix_by"] = int(item["fix_by"])
         item["exploited"] = bool(item["exploited"])

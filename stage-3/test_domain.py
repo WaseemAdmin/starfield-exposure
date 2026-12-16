@@ -1,10 +1,11 @@
 """Isolated tests for validated domain operations inside a caller's transaction."""
 
+import json
 import sqlite3
 import unittest
 
 from common import ApiError
-from domain import execute
+from domain import execute, via_for
 
 
 class DomainTests(unittest.TestCase):
@@ -16,7 +17,8 @@ class DomainTests(unittest.TestCase):
             CREATE TABLE deployments(deployment_id TEXT PRIMARY KEY, team_id TEXT,
                 criticality INTEGER, windows TEXT, last_scan_day TEXT);
             CREATE TABLE releases(ecosystem TEXT, package TEXT, version TEXT, day TEXT,
-                version_id TEXT, yanked_day TEXT, PRIMARY KEY(ecosystem,package,version_id));
+                version_id TEXT, yanked_day TEXT, requires TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY(ecosystem,package,version_id));
             CREATE TABLE advisories(advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT,
                 ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT);
             CREATE TABLE packages(deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT,
@@ -77,7 +79,7 @@ class DomainTests(unittest.TestCase):
         packages = [{"package": p, "version": "0.0.0"} for p in ("z", "p")]
         for p in packages:
             self.assertEqual(self.call("releases", **p)["release"],
-                             {**p, "day": 0, "ecosystem": "plain"})
+                             {**p, "day": 0, "ecosystem": "plain", "requires": []})
         self.conflict("already_released", self.call, "releases", **packages[0])
         previous = self.call("scans", "d", packages=packages)
         self.assertEqual(previous["deployment"]["packages"],
@@ -114,6 +116,7 @@ class DomainTests(unittest.TestCase):
                 "deployment_id": "d", "advisory_id": "a", "ecosystem": "plain",
                 "package": "p", "version": "0.0.0",
                 "opened_day": day, "fix_by": day + 7, "exploited": True, "overdue": late,
+                "via": ["p"],
             }])
 
     def test_thresholds_and_scoped_pagination(self):
@@ -144,7 +147,8 @@ class DomainTests(unittest.TestCase):
                 original = {"ecosystem": ecosystem, "package": "p", "version": released}
                 other = {**original, "version": alias}
                 self.conflict("unknown_release", self.call, "yanks", **other)
-                self.assertEqual(self.call("releases", **original)["release"], {**original, "day": 0})
+                self.assertEqual(self.call("releases", **original)["release"],
+                                 {**original, "day": 0, "requires": []})
                 self.conflict("already_released", self.call, "releases", **other)
                 self.assertEqual(self.call("yanks", **other)["yank"], {**original, "day": 0})
                 self.conflict("already_yanked", self.call, "yanks", **original)
@@ -214,6 +218,73 @@ class DomainTests(unittest.TestCase):
         # Heron pads the release, whereas Crane compares the dot as another run.
         row, = self.call("exposures")["exposures"]
         self.assertEqual(row["ecosystem"], "crane")
+
+    def test_release_persists_original_requirements(self):
+        requires = [
+            {"package": "unused", "range": {"introduced": "0!1.0", "fixed": "2.0"}},
+            {"package": "libz", "range": {"introduced": None, "fixed": "3.post1"}},
+        ]
+        body = {"ecosystem": "heron", "package": "app", "version": "2.1", "day": 3}
+        self.assertEqual(self.call("releases", **body, requires=requires)["release"],
+                         {**body, "requires": requires})
+        self.conflict("already_released", self.call, "releases",
+                      **{**body, "version": "2.1.0"}, requires=[])
+        stored = self.db.execute("SELECT requires FROM releases").fetchone()[0]
+        self.assertEqual(stored, json.dumps(requires, separators=(",", ":"), sort_keys=True))
+        self.assertEqual(json.loads(stored), requires)
+
+    def test_via_follows_installed_edges_across_diamonds_and_cycles(self):
+        self.assertEqual(via_for(self.db, []), {})
+        graph = {
+            "app": ["left", "right", "absent"],
+            "worker": ["p"],
+            "left": ["p"],
+            "right": ["p"],
+            "p": ["left"],
+            "cycle-a": ["cycle-b"],
+            "cycle-b": ["cycle-a"],
+            "solo": [],
+        }
+        for name, targets in graph.items():
+            requires = [
+                {"package": target, "range": {"introduced": "2", "fixed": None}}
+                for target in targets
+            ]
+            self.call("releases", ecosystem="heron", package=name, version="1", requires=requires)
+        self.call("releases", package="absent", version="1.0.0")
+        self.call("releases", package="p", version="1.0.0")
+        packages = [{"ecosystem": "heron", "package": name, "version": "0!1.0"} for name in graph]
+        packages += [{"ecosystem": "plain", "package": name, "version": "1.0.0"}
+                     for name in ("absent", "p")]
+        self.call("scans", "d", day=1, packages=packages)
+        for advisory in ("A", "B"):
+            self.call("advisories", day=2, ecosystem="heron", package="p",
+                      advisory_id=advisory, severity=90, likelihood=0,
+                      ranges=[{"introduced": None, "fixed": None}])
+        expected = {
+            ("heron", "app"): ["app"],
+            ("heron", "worker"): ["worker"],
+            ("heron", "left"): ["app", "worker"],
+            ("heron", "right"): ["app"],
+            ("heron", "p"): ["app", "worker"],
+            ("heron", "cycle-a"): [],
+            ("heron", "cycle-b"): [],
+            ("heron", "solo"): ["solo"],
+            ("plain", "absent"): ["absent"],
+            ("plain", "p"): ["p"],
+        }
+        self.assertEqual(via_for(self.db, packages), expected)
+        for day, removed, roots in [
+            (2, set(), ["app", "worker"]),
+            (3, {"app", "right"}, ["worker"]),
+            (4, {"app", "right", "worker"}, []),
+        ]:
+            if removed:
+                remaining = [entry for entry in packages if entry["package"] not in removed]
+                self.call("scans", "d", day=day, packages=remaining)
+            rows = self.call("exposures", day=day, query={"deployment_id": "d", "limit": 2})["exposures"]
+            self.assertEqual([(row["advisory_id"], row["via"], row["fix_by"]) for row in rows],
+                             [("A", roots, 9), ("B", roots, 9)])
 
 
 if __name__ == "__main__":

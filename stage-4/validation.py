@@ -11,6 +11,7 @@ PACKAGE_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 DECIMAL_PATTERN = re.compile(r"[0-9]+")
 GET_OPERATIONS = {"export", "advisory", "deployment", "exposures", "summary"}
 AS_OF_OPERATIONS = {"deployment", "exposures", "summary"}
+KNOWN_OPERATIONS = {"exposures", "summary"}
 
 
 def _invalid():
@@ -160,6 +161,14 @@ def _range(value, ecosystem):
         raise _invalid()
 
 
+def _ranges(values, ecosystem):
+    _array(values)
+    if not 1 <= len(values) <= 10:
+        raise _invalid()
+    for value in values:
+        _range(value, ecosystem)
+
+
 def _yanks(body):
     _fields(body, ("day", "package", "version"), ("ecosystem",))
     _package_version(body)
@@ -193,16 +202,40 @@ def _advisories(body):
     ecosystem = _ecosystem(body.get("ecosystem", "plain"))
     _integer(body["severity"], 0, 100)
     _integer(body["likelihood"], 0, 1000)
-    ranges = body["ranges"]
-    _array(ranges)
-    if not 1 <= len(ranges) <= 10:
+    _ranges(body["ranges"], ecosystem)
+
+
+def _amendments(body, ecosystem=None):
+    _fields(body, ("day",), ("ranges", "severity"))
+    if len(body) == 1:
         raise _invalid()
-    for affected_range in ranges:
-        _range(affected_range, ecosystem)
+    if "severity" in body:
+        _integer(body["severity"], 0, 100)
+    if "ranges" not in body:
+        return
+    if ecosystem is not None:
+        _ranges(body["ranges"], _ecosystem(ecosystem))
+        return
+
+    # Before path authorization the advisory's ecosystem may be unavailable.
+    # A refusal can still use a canonical body if one ecosystem accepts all ranges.
+    for candidate in ECOSYSTEMS:
+        try:
+            _ranges(body["ranges"], candidate)
+        except ApiError:
+            continue
+        return
+    raise _invalid()
+
+
+def _withdrawal(body):
+    _fields(body, ("day",))
 
 
 def _exploited(body):
-    _fields(body, ("day",))
+    _fields(body, ("day",), ("since",))
+    if "since" in body:
+        _integer(body["since"], 0, body["day"])
 
 
 def _scans(body):
@@ -240,23 +273,33 @@ def _freezes(body):
     _integer(body["until"], body["from"])
 
 
+def _acceptances(body):
+    _fields(body, ("day", "deployment_id", "advisory_id", "until"))
+    _match(body["deployment_id"], ID_PATTERN)
+    _match(body["advisory_id"], ID_PATTERN)
+    _integer(body["until"], body["day"])
+
+
 BODY_VALIDATORS = {
     "tokens": _tokens,
     "releases": _releases,
     "yanks": _yanks,
     "advisories": _advisories,
+    "amendments": _amendments,
+    "withdrawal": _withdrawal,
     "exploited": _exploited,
     "scans": _scans,
     "changes": _changes,
     "plans": _plans,
     "freezes": _freezes,
+    "acceptances": _acceptances,
 }
 
 
 def _exposure_query(query):
-    if query.keys() - {"deployment_id", "limit", "after", "ecosystem", "as_of"}:
+    if query.keys() - {"deployment_id", "limit", "after", "ecosystem", "as_of", "known"}:
         raise _invalid()
-    if any(len(values) != 1 for name, values in query.items() if name != "as_of"):
+    if any(len(values) != 1 for name, values in query.items() if name not in {"as_of", "known"}):
         raise _invalid()
     result = {"limit": 100}
     if "ecosystem" in query:
@@ -283,20 +326,32 @@ def _exposure_query(query):
     return result
 
 
-def validate(op, raw, query):
+def _query_day(values):
+    if len(values) != 1 or not DECIMAL_PATTERN.fullmatch(values[0]):
+        raise _invalid()
+    # Discard leading zeros before conversion.
+    return int(values[0].lstrip("0") or "0")
+
+
+def validate(op, raw, query, *, ecosystem=None):
     """Return the body and query after structural validation."""
     if op == "exposures":
         normalized_query = _exposure_query(query)
     else:
         allowed = {"as_of"} if op in AS_OF_OPERATIONS else set()
+        if op in KNOWN_OPERATIONS:
+            allowed.add("known")
         if query.keys() - allowed:
             raise _invalid()
         normalized_query = {}
     if op in AS_OF_OPERATIONS and "as_of" in query:
-        dates = query["as_of"]
-        if len(dates) != 1 or not DECIMAL_PATTERN.fullmatch(dates[0]):
+        normalized_query["as_of"] = _query_day(query["as_of"])
+    if op in KNOWN_OPERATIONS and "known" in query:
+        if "as_of" not in normalized_query:
             raise _invalid()
-        normalized_query["as_of"] = int(dates[0])
+        known = _query_day(query["known"])
+        _integer(known, normalized_query["as_of"])
+        normalized_query["known"] = known
     if op in GET_OPERATIONS:
         if raw:
             raise _invalid()
@@ -307,5 +362,9 @@ def validate(op, raw, query):
         _reset(body)
     elif op != "import":
         _integer(body.get("day"), 0)
-        BODY_VALIDATORS[op](body)
+        validator = BODY_VALIDATORS[op]
+        if op == "amendments":
+            validator(body, ecosystem)
+        else:
+            validator(body)
     return body, normalized_query

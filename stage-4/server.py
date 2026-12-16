@@ -1,4 +1,4 @@
-"""HTTP entry point for Exposure Stage 2."""
+"""HTTP entry point for Exposure Stage 4."""
 
 import json
 import os
@@ -23,6 +23,7 @@ ROUTES = {
     ("POST", "/yanks"): "yanks",
     ("POST", "/advisories"): "advisories",
     ("GET", "/exposures"): "exposures",
+    ("POST", "/acceptances"): "acceptances",
     ("POST", "/plans"): "plans",
     ("POST", "/freezes"): "freezes",
     ("GET", "/summary"): "summary",
@@ -30,6 +31,8 @@ ROUTES = {
 ID_ROUTES = {
     ("GET", "advisories", ""): "advisory",
     ("POST", "advisories", "/exploited"): "exploited",
+    ("POST", "advisories", "/amendments"): "amendments",
+    ("POST", "advisories", "/withdrawal"): "withdrawal",
     ("GET", "deployments", ""): "deployment",
     ("POST", "deployments", "/scans"): "scans",
     ("POST", "deployments", "/changes"): "changes",

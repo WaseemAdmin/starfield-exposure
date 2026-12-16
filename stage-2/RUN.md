@@ -1,10 +1,10 @@
-# Run Exposure Stage 1
+# Run Exposure Stage 2
 
 From the repository root, build and start the service with Docker:
 
 ```sh
-docker build -t exposure-stage1 ./stage-1
-docker run -d --name exposure-stage1 -e PORT=8080 -p 8080:8080 exposure-stage1
+docker build -t exposure-stage2 ./stage-2
+docker run -d --name exposure-stage2 -e PORT=8080 -p 8080:8080 exposure-stage2
 curl --fail --retry 20 --retry-connrefused --retry-delay 1 http://localhost:8080/health
 ```
 
@@ -12,6 +12,11 @@ The health endpoint returns HTTP 200 after SQLite initialization. Application
 requests use the tokens and deployments supplied to `POST /_test/reset`. The
 container runs Python 3.12 with standard-library dependencies and can run without
 outbound network access.
+
+Open `http://localhost:8080/dashboard` and enter the ops token supplied to
+`POST /_test/reset` or carried forward by `POST /_test/import`. The dashboard
+loads its page and fleet data from the same service. Stage 2 accepts exports from
+Stage 1 through the import endpoint.
 
 `PORT` defaults to `8080`. For a different container port, pass the same port
 as the container side of Docker's `-p` mapping. `DB_PATH` defaults to
@@ -22,8 +27,8 @@ To retain the database across container replacement, mount a named volume and
 set `DB_PATH` to a file on it when creating the container:
 
 ```sh
-docker run -d --name exposure-stage1-persistent -p 8081:8080 -v exposure-stage1-data:/data -e DB_PATH=/data/exposure.db exposure-stage1
+docker run -d --name exposure-stage2-persistent -p 8081:8080 -v exposure-stage2-data:/data -e DB_PATH=/data/exposure.db exposure-stage2
 ```
 
-For local development, run `python server.py` from `stage-1` with Python 3.12
+For local development, run `python server.py` from `stage-2` with Python 3.12
 or later. The same environment variables apply.

@@ -3,13 +3,11 @@
 import json
 import re
 
-from common import ApiError, version_key
+from common import ApiError, ECOSYSTEMS, version_key
 
 
 ID_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION_COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
-VERSION_PATTERN = re.compile(rf"{VERSION_COMPONENT}(?:\.{VERSION_COMPONENT}){{2}}")
 LIMIT_PATTERN = re.compile(r"[0-9]+")
 GET_OPERATIONS = {"export", "advisory", "deployment", "exposures", "summary"}
 
@@ -67,6 +65,12 @@ def _array(value):
 def _match(value, pattern):
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise _invalid()
+
+
+def _ecosystem(value):
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise _invalid()
+    return value
 
 
 def _token(value):
@@ -139,19 +143,23 @@ def _tokens(body):
 
 
 def _package_version(item):
-    _match(item["package"], PACKAGE_PATTERN)
-    _match(item["version"], VERSION_PATTERN)
+    package = item["package"]
+    _match(package, PACKAGE_PATTERN)
+    ecosystem = _ecosystem(item.get("ecosystem", "plain"))
+    version_key(item["version"], ecosystem)
+    return ecosystem, package
 
 
 def _releases(body):
-    _fields(body, ("day", "package", "version"))
+    _fields(body, ("day", "package", "version"), ("ecosystem",))
     _package_version(body)
 
 
 def _advisories(body):
-    _fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"))
+    _fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"), ("ecosystem",))
     _match(body["advisory_id"], ID_PATTERN)
     _match(body["package"], PACKAGE_PATTERN)
+    ecosystem = _ecosystem(body.get("ecosystem", "plain"))
     _integer(body["severity"], 0, 100)
     _integer(body["likelihood"], 0, 1000)
     ranges = body["ranges"]
@@ -160,12 +168,12 @@ def _advisories(body):
         raise _invalid()
     for affected_range in ranges:
         _fields(affected_range, ("introduced", "fixed"))
-        introduced, fixed = affected_range["introduced"], affected_range["fixed"]
-        for version in (introduced, fixed):
-            if version is not None:
-                _match(version, VERSION_PATTERN)
+        introduced = affected_range["introduced"]
+        fixed = affected_range["fixed"]
+        introduced = None if introduced is None else version_key(introduced, ecosystem)
+        fixed = None if fixed is None else version_key(fixed, ecosystem)
         if introduced is not None and fixed is not None:
-            if version_key(introduced) >= version_key(fixed):
+            if introduced >= fixed:
                 raise _invalid()
 
 
@@ -177,14 +185,13 @@ def _scans(body):
     _fields(body, ("day", "packages"))
     packages = body["packages"]
     _array(packages)
-    names = set()
+    identities = set()
     for package in packages:
-        _fields(package, ("package", "version"))
-        _package_version(package)
-        name = package["package"]
-        if name in names:
+        _fields(package, ("package", "version"), ("ecosystem",))
+        identity = _package_version(package)
+        if identity in identities:
             raise _invalid()
-        names.add(name)
+        identities.add(identity)
 
 
 def _changes(body):
@@ -202,23 +209,34 @@ def _plans(body):
     _integer(body["slots"], 0, 1000)
 
 
+def _freezes(body):
+    _fields(body, ("day", "deployment_id", "from", "until"))
+    _match(body["deployment_id"], ID_PATTERN)
+    _integer(body["from"], body["day"])
+    _integer(body["until"], body["from"])
+
+
 BODY_VALIDATORS = {
     "tokens": _tokens,
     "releases": _releases,
+    "yanks": _releases,
     "advisories": _advisories,
     "exploited": _exploited,
     "scans": _scans,
     "changes": _changes,
     "plans": _plans,
+    "freezes": _freezes,
 }
 
 
 def _exposure_query(query):
-    if query.keys() - {"deployment_id", "limit", "after"}:
+    if query.keys() - {"deployment_id", "limit", "after", "ecosystem"}:
         raise _invalid()
     if any(len(values) != 1 for values in query.values()):
         raise _invalid()
     result = {"limit": 100}
+    if "ecosystem" in query:
+        result["ecosystem"] = _ecosystem(query["ecosystem"][0])
     if "deployment_id" in query:
         deployment_id = query["deployment_id"][0]
         _match(deployment_id, ID_PATTERN)
@@ -258,6 +276,6 @@ def validate(op, raw, query):
     if op == "reset":
         _reset(body)
     elif op != "import":
+        _integer(body.get("day"), 0)
         BODY_VALIDATORS[op](body)
-        _integer(body["day"], 0)
     return body, normalized_query

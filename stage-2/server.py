@@ -1,10 +1,11 @@
-"""HTTP entry point for Exposure Stage 1."""
+"""HTTP entry point for Exposure Stage 2."""
 
 import json
 import os
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 import storage
@@ -13,14 +14,17 @@ from common import ApiError
 
 ROUTES = {
     ("GET", "/health"): "health",
+    ("GET", "/dashboard"): "dashboard",
     ("POST", "/_test/reset"): "reset",
     ("GET", "/_test/export"): "export",
     ("POST", "/_test/import"): "import",
     ("POST", "/tokens"): "tokens",
     ("POST", "/releases"): "releases",
+    ("POST", "/yanks"): "yanks",
     ("POST", "/advisories"): "advisories",
     ("GET", "/exposures"): "exposures",
     ("POST", "/plans"): "plans",
+    ("POST", "/freezes"): "freezes",
     ("GET", "/summary"): "summary",
 }
 ID_ROUTES = {
@@ -32,6 +36,11 @@ ID_ROUTES = {
 }
 DECIMAL = re.compile(r"[0-9]+")
 HEXADECIMAL = re.compile(rb"[0-9a-fA-F]+")
+DASHBOARD = Path(__file__).with_name("dashboard.html")
+DASHBOARD_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'"
+)
 
 
 def _route(method, path):
@@ -72,6 +81,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw = self._read_body()
         if op == "health":
             self._send_json(200, {"status": "ok"})
+            return
+        if op == "dashboard":
+            self._send_payload(
+                200,
+                DASHBOARD.read_bytes(),
+                "text/html; charset=utf-8",
+                (("Content-Security-Policy", DASHBOARD_POLICY),),
+            )
             return
 
         token = None
@@ -143,17 +160,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 raise ValueError
 
     def _send_json(self, status, response):
-        payload = None if response is None else json.dumps(response, separators=(",", ":"))
-        encoded = None if payload is None else payload.encode("utf-8")
+        payload = None
+        if response is not None:
+            payload = json.dumps(response, separators=(",", ":")).encode("utf-8")
+        self._send_payload(status, payload, "application/json")
+
+    def _send_payload(self, status, payload, content_type, headers=()):
         self.send_response(status)
         if self.close_connection:
             self.send_header("Connection", "close")
-        if encoded is not None:
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
+        for name, value in headers:
+            self.send_header(name, value)
+        if payload is not None:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        if encoded is not None and self.command != "HEAD":
-            self.wfile.write(encoded)
+        if payload is not None and self.command != "HEAD":
+            self.wfile.write(payload)
 
     def _send_error(self, status, code, message):
         self._send_json(status, {"error": {"code": code, "message": message}})

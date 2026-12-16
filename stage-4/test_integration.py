@@ -111,7 +111,7 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(self.request("/deployments/d")["deployment"]["packages"], [])
             self.request(path, dict(scan, day=0), "new", "ok", 409, "idempotency_key_reuse")
             self.request(path, dict(scan, day=False), "new", "ok", 422, "validation_failed")
-            self.request(path, scan, "new", "late", 409, "stale_time")
+            self.assertEqual(self.request(path, scan, "new", "late")["deployment"]["last_scan_day"], 5)
             self.request("/tokens", {"day": 7, "team_id": "t", "token": "s"},
                          "o", "used", 409, "token_taken")
             self.request("/_test/import", dict(snapshot, data=snapshot["data"] + "!"),
@@ -342,7 +342,7 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(page["exposures"], [
                     dict(deployment_id="d", advisory_id="A", package="lib", ecosystem="heron",
                          version=version, opened_day=opened, fix_by=opened + 7,
-                         via=via, exploited=day >= 5, overdue=False)])
+                         via=via, exploited=day >= 5, overdue=False, accepted_until=None)])
             self.assertEqual(self.request("/exposures?as_of=4&after=d/A")["exposures"], [])
             self.assertEqual(self.request("/exposures?as_of=4&ecosystem=plain")["exposures"], [])
             self.assertEqual(self.request("/summary")["day"], 13)
@@ -399,6 +399,95 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("/summary")["open_exposures"], 0)
         self.request("/_test/reset", RESET, status=204)
         self.assertEqual(self.request("/summary?as_of=0")["day"], 0)
+
+    def test_late_observations_and_advisory_revisions(self):
+        pkg = dict(ecosystem="heron", package="lib", version="1")
+        for version in ("1", "2"):
+            self.request("/releases", dict(pkg, version=version, day=0), "f", version, 201)
+        adv = dict(advisory_id="a", ecosystem="heron", package="lib", severity=40,
+                   likelihood=1, ranges=[dict(introduced=None, fixed="2")], day=1)
+        self.request("/advisories", adv, "f", "pub", 201)
+        scan = "/deployments/d/scans"
+        self.request(scan, dict(day=2, packages=[pkg]), "s", "first")
+        amend = "/advisories/a/amendments"
+        flag = "/advisories/a/exploited"
+        self.request(amend, dict(day=3, ranges=[dict(introduced="1", fixed="1.0")]),
+                     "f", "bad", 422, "validation_failed")
+        self.request(flag, dict(day=5, since=0), "f", "early", 409, "before_publication")
+        self.request(amend, dict(day=5, severity=90), "f", "sev")
+        self.request(scan, dict(day=7, packages=[dict(pkg, version="1.0")]), "s", "latest")
+        self.request(flag, dict(day=10, since=4), "f", "flag")
+        self.assertEqual(self.request("/summary")["risk"], 18000)
+        late = self.request(scan, dict(day=6, packages=[]), "s", "gap")
+        self.assertEqual(late["deployment"]["last_scan_day"], 7)
+        self.assertEqual(self.request("/summary")["risk"], 3600)
+        self.assertEqual(self.request("/deployments/d?as_of=6")["deployment"]["packages"], [])
+        acceptance = dict(day=10, deployment_id="d", advisory_id="a", until=15)
+        self.request("/acceptances", acceptance, "two", "no", 404, "not_found")
+        self.request("/acceptances", acceptance, "one", "yes", 201)
+        self.request("/acceptances", dict(acceptance, until=12), "o", "short", 201)
+        self.request("/advisories/a/withdrawal", dict(day=16), "f", "withdraw")
+        self.request(amend, dict(day=17, severity=50), "f", "gone", 409, "withdrawn")
+        self.request(scan, dict(day=1, packages=[]), "s", "old", 409, "stale_time")
+        self.request(scan, dict(day=2, packages=[pkg]), "s", "boundary")
+        self.request("/summary?as_of=10&known=9", status=422)
+        self.request("/summary?as_of=10&known=17", status=422)
+        self.request("/summary?known=16", status=422)
+        snapshot = self.request("/_test/export")
+        for transfer in (False, True):
+            self.stop()
+            if transfer:
+                self.path += ".new"
+            self.start()
+            if transfer:
+                self.request("/_test/import", snapshot, status=204)
+            for query, risk in [("4&known=9", 160), ("4", 1600), ("6&known=9", 360),
+                                ("6", 0), ("9", 3600), ("10", 0), ("15", 0), ("16", 0)]:
+                self.assertEqual(self.request("/summary?as_of=" + query)["risk"], risk)
+            for query, expected in [("4", (2, 92, None)), ("9&known=9", (2, 9, None)),
+                                    ("9", (7, 14, None)), ("15", (7, 14, 15))]:
+                row = self.request("/exposures?as_of=" + query)["exposures"][0]
+                self.assertEqual((row["opened_day"], row["fix_by"], row["accepted_until"]), expected)
+                self.assertFalse(row["overdue"])
+            self.assertEqual(self.request("/summary")["day"], 16)
+            self.assertEqual(self.request("/exposures")["exposures"], [])
+
+    def test_stage_three_knowledge_floor_and_prior_refusals(self):
+        old = Path(__file__).resolve().parents[1] / "stage-3" / "server.py"
+        if not old.is_file():
+            self.skipTest("This migration test uses the accepted sibling service")
+        self.stop()
+        self.path += ".old"
+        self.start(old)
+        self.request("/_test/reset", RESET, status=204)
+        item = dict(package="lib", version="1.0.0")
+        scan = "/deployments/d/scans"
+        records = [
+            ("/releases", dict(item, day=0, requires=[]), "f", "r", 201),
+            (scan, dict(day=1, packages=[item]), "s", "s", 200),
+            ("/advisories", dict(advisory_id="A", package="lib", day=2, severity=90,
+                                 likelihood=1, ranges=[dict(introduced=None, fixed=None)]), "f", "a", 201),
+            ("/plans", dict(day=8, slots=1), "o", "plan", 201),
+            ("/advisories/A/exploited", dict(day=8, since=3), "f", "flag", 422),
+            (scan, dict(day=7, packages=[]), "s", "stale", 409),
+        ]
+        expected = [self.request(*args) for args in records]
+        snapshot = self.request("/_test/export")
+        for n in range(2):
+            self.stop()
+            self.path += ".new"
+            self.start()
+            self.request("/_test/import", snapshot, status=204)
+            self.assertEqual([self.request(*args) for args in records], expected)
+            self.request("/summary?as_of=3&known=7", status=422)
+            self.assertEqual(self.request("/summary?as_of=3&known=8")["risk"], 360)
+            self.request(scan, dict(day=7, packages=[]), "s", f"old{n}", 409, "stale_time")
+            if n == 0:
+                self.request("/advisories/A/exploited", dict(day=9, since=3), "f", "new")
+                self.request(scan, dict(day=8, packages=[]), "s", "at-floor")
+                snapshot = self.request("/_test/export")
+        self.assertEqual(self.request("/summary?as_of=3")["risk"], 3600)
+        self.assertEqual(self.request("/summary")["open_exposures"], 0)
 
     def test_concurrent_plan_and_replay(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:

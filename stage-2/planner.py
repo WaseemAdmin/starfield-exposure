@@ -1,4 +1,4 @@
-"""Select a released target for each eligible installation, then allocate slots."""
+"""Rank upgrades by risk avoided before the next window and share eligible slots."""
 
 import json
 from bisect import bisect_left
@@ -11,10 +11,14 @@ from common import version_key
 class Targets:
     """Index each advisory's union of ranges over the sorted releases of one package."""
 
-    def __init__(self, versions, advisories):
-        self.versions = sorted(versions, key=version_key)
-        self.index = {v: i for i, v in enumerate(self.versions)}
-        keys = list(map(version_key, self.versions))
+    def __init__(self, ecosystem, versions, advisories):
+        self.ecosystem = ecosystem
+        releases = sorted((version_key(v, ecosystem), v, yanked) for v, yanked in versions)
+        keys = [key for key, _, _ in releases]
+        self.versions = [v for _, v, _ in releases]
+        self.index = {key: i for i, key in enumerate(keys)}
+        # Keep yanked releases in the index because a scan can still name one.
+        self.allowed = [i for i, (_, _, yanked) in enumerate(releases) if not yanked]
         n = len(keys)
         # Sweep range boundaries once. The bit set identifies active advisories
         # even when their severity is zero or multiple ranges overlap.
@@ -26,8 +30,8 @@ class Targets:
             spans = []
             for r in json.loads(ranges):
                 lo, hi = r["introduced"], r["fixed"]
-                start = bisect_left(keys, version_key(lo)) if lo else 0
-                stop = bisect_left(keys, version_key(hi)) if hi else n
+                start = bisect_left(keys, version_key(lo, ecosystem)) if lo else 0
+                stop = bisect_left(keys, version_key(hi, ecosystem)) if hi else n
                 if start < stop:
                     spans.append((start, stop))
             merged = []
@@ -54,10 +58,10 @@ class Targets:
         self.costs = list(accumulate(costs[:-1]))
         self.cache = {}
 
-    def choose(self, current, wait, penalties):
+    def choose(self, current, wait, penalties, purchased=None):
         # A still-affected upgrade retains the existing deadline. New exposures
         # cannot become overdue before the next window (at most seven days).
-        index = self.index[current]
+        index = self.index[version_key(current, self.ecosystem)]
         active = self.masks[index]
         if not active or index == len(self.versions) - 1:
             return None
@@ -68,7 +72,8 @@ class Targets:
             self.cache[signature] = self._rank(wait, penalties)
         costs, order = self.cache[signature]
         for i in order:
-            if i > index and active & ~self.masks[i]:
+            if (i > index and active & ~self.masks[i]
+                    and (purchased is None or self.versions[i] in purchased)):
                 return costs[index] - costs[i], self.versions[i]
         return None
 
@@ -80,35 +85,39 @@ class Targets:
                 extra[start] += penalty
                 extra[stop] -= penalty
         costs = [base * wait + late for base, late in zip(self.costs, accumulate(extra))]
-        return costs, sorted(range(len(costs)), key=costs.__getitem__)
+        return costs, sorted(self.allowed, key=costs.__getitem__)
 
 
 def upgrades(db, day, slots):
     if not slots:
         return []
+    frozen = {dep for dep, start, end in db.execute("SELECT * FROM freezes")
+              if int(start) <= day <= int(end)}
     available = {}
     for dep, criticality, windows in db.execute(
         "SELECT deployment_id, criticality, windows FROM deployments"
     ):
         days = json.loads(windows)
-        if day % 7 in days:
+        if dep not in frozen and day % 7 in days:
             wait = min((w - day) % 7 or 7 for w in days)
             available[dep] = criticality, wait
     if not available:
         return []
 
     versions = defaultdict(list)
-    for package, version in db.execute("SELECT package, version FROM releases"):
-        versions[package].append(version)
+    for eco, name, version, yanked in db.execute(
+        "SELECT ecosystem, package, version, yanked_day IS NOT NULL FROM releases"
+    ):
+        versions[eco, name].append((version, yanked))
     advisories = defaultdict(list)
     affected_package = {}
-    for package, aid, ranges, severity, exploited, likelihood in db.execute(
-        "SELECT package, advisory_id, ranges, severity, exploited_day IS NOT NULL, "
+    for eco, name, aid, ranges, severity, exploited, likelihood in db.execute(
+        "SELECT ecosystem, package, advisory_id, ranges, severity, exploited_day IS NOT NULL, "
         "likelihood FROM advisories"
     ):
-        advisories[package].append((aid, ranges, severity, exploited, likelihood))
-        affected_package[aid] = package
-    targets = {p: Targets(versions[p], rows) for p, rows in advisories.items()
+        advisories[eco, name].append((aid, ranges, severity, exploited, likelihood))
+        affected_package[aid] = (eco, name)
+    targets = {p: Targets(p[0], versions[p], rows) for p, rows in advisories.items()
                if len(versions[p]) > 1}
     if not targets:
         return []
@@ -127,16 +136,51 @@ def upgrades(db, day, slots):
             if late > 0:
                 penalties[dep, package].append((aid, late))
 
-    candidates = []
-    for dep, package, current in db.execute("SELECT * FROM packages"):
+    # Each installation nominates its best target. Aggregate the value of a
+    # shared target across deployments, keeping plain upgrades independent.
+    groups = defaultdict(list)
+    for dep, eco, name, current in db.execute("SELECT * FROM packages"):
+        package = eco, name
         if dep not in available or package not in targets:
             continue
         criticality, wait = available[dep]
         choice = targets[package].choose(current, wait, penalties.get((dep, package), ()))
         if choice is not None:
-            gain, target = choice
-            candidates.append((-criticality * gain, dep, package, target))
-    # Even neutral or negative gains must fill remaining slots when they close
-    # an exposure. A deployment/package pair appears at most once.
-    return [{"deployment_id": dep, "package": package, "version": version}
-            for _, dep, package, version in sorted(candidates)[:slots]]
+            gain, version = choice
+            slot = (eco, name, version, dep if eco == "plain" else "")
+            groups[slot].append((dep, current, criticality * gain))
+
+    def priority(slot):
+        members = groups[slot]
+        # Stable deployment/name tie breaking also preserves Stage 1 plans
+        # exactly when verifying a journal made entirely of plain releases.
+        return -sum(m[2] for m in members), min(m[0] for m in members), slot
+
+    ranked = sorted(groups, key=priority)
+    selected = defaultdict(set)
+    result = []
+
+    def add(dep, eco, name, version):
+        result.append({"deployment_id": dep, "ecosystem": eco, "package": name,
+                       "version": version})
+
+    for slot in ranked[:slots]:
+        eco, name, version, _ = slot
+        if eco != "plain":
+            selected[eco, name].add(version)
+        for dep, _, _ in sorted(groups[slot]):
+            add(dep, eco, name, version)
+
+    # A deployment whose preferred version lost the ranking may still share
+    # a selected target at no extra slot cost. Never upgrade a pair twice.
+    for slot in ranked[slots:]:
+        eco, name, _, _ = slot
+        package = eco, name
+        if package not in selected:
+            continue
+        for dep, current, _ in sorted(groups[slot]):
+            choice = targets[package].choose(current, available[dep][1],
+                                             penalties.get((dep, package), ()), selected[package])
+            if choice is not None and choice[0] >= 0:
+                add(dep, eco, name, choice[1])
+    return result

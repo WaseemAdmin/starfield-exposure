@@ -11,7 +11,7 @@ import zlib
 import domain
 import planner
 import validation
-from common import ApiError
+from common import ApiError, version_id
 
 _lock = threading.Lock()
 _db = None
@@ -29,36 +29,41 @@ CREATE TABLE IF NOT EXISTS deployments(
     windows TEXT, last_scan_day TEXT
 );
 CREATE TABLE IF NOT EXISTS releases(
-    package TEXT, version TEXT, day TEXT, PRIMARY KEY(package, version)
+    ecosystem TEXT, package TEXT, version TEXT, day TEXT, version_id TEXT,
+    yanked_day TEXT, PRIMARY KEY(ecosystem, package, version_id)
 );
 CREATE TABLE IF NOT EXISTS advisories(
-    advisory_id TEXT PRIMARY KEY, package TEXT, ranges TEXT, severity INTEGER,
+    advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT, ranges TEXT, severity INTEGER,
     likelihood INTEGER, published_day TEXT, exploited_day TEXT
 );
-CREATE INDEX IF NOT EXISTS advisory_package ON advisories(package);
+CREATE INDEX IF NOT EXISTS advisory_package ON advisories(ecosystem, package);
 CREATE TABLE IF NOT EXISTS packages(
-    deployment_id TEXT, package TEXT, version TEXT, PRIMARY KEY(deployment_id, package)
+    deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT,
+    PRIMARY KEY(deployment_id, ecosystem, package)
 );
-CREATE INDEX IF NOT EXISTS installed ON packages(package);
+CREATE INDEX IF NOT EXISTS installed ON packages(ecosystem, package);
 CREATE TABLE IF NOT EXISTS exposures(
     deployment_id TEXT, advisory_id TEXT, opened_day TEXT, fix_by TEXT,
     PRIMARY KEY(deployment_id, advisory_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS plans(day TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS freezes(
+    deployment_id TEXT NOT NULL, start_day TEXT NOT NULL, until_day TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS retries(
     caller TEXT, key TEXT, fingerprint TEXT, status INTEGER, record TEXT,
-    PRIMARY KEY(caller, key)
+    legacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(caller, key)
 );
 CREATE TABLE IF NOT EXISTS verified_exports(digest TEXT PRIMARY KEY);
 """
 
 _TABLES = ("clock", "callers", "used_tokens", "deployments", "releases", "advisories",
-           "packages", "exposures", "plans", "retries")
+           "packages", "exposures", "plans", "freezes", "retries")
 _PERMISSIONS = {
-    "feed": {"releases", "advisories", "exploited"},
+    "feed": {"releases", "yanks", "advisories", "exploited"},
     "scanner": {"scans"},
-    "ops": {"tokens", "plans", "changes", "deployment", "exposures", "advisory", "summary"},
-    "team": {"deployment", "exposures"},
+    "ops": {"tokens", "freezes", "plans", "changes", "deployment", "exposures", "advisory", "summary"},
+    "team": {"freezes", "deployment", "exposures"},
 }
 
 
@@ -135,12 +140,17 @@ def _authorize(db, op, ident, caller, team):
             raise ApiError(404, "not_found")
 
 
-def _apply(db, op, ident, body, today):
+def _apply(db, op, ident, body, today, team):
     day = body["day"]
     if day < today:
         raise ApiError(409, "stale_time")
     if op == "tokens":
         result = _rotate(db, body)
+    elif op == "freezes":
+        _deployment_access(db, body["deployment_id"], team)
+        db.execute("INSERT INTO freezes VALUES (?, ?, ?)",
+                   (body["deployment_id"], str(body["from"]), str(body["until"])))
+        result = 201, {"freeze": body}
     elif op == "plans":
         if not db.execute("INSERT OR IGNORE INTO plans VALUES (?)", (str(day),)).rowcount:
             raise ApiError(409, "already_planned")
@@ -156,30 +166,39 @@ def _apply(db, op, ident, body, today):
     return result
 
 
-def _write(db, caller, key, op, ident, body, today):
+def _write(db, caller, key, op, ident, body, today, team):
     global _summary
     if not key or len(key) > 200:
         raise ApiError(422, "validation_failed")
     request = _json([op, ident, body])
     fingerprint = hashlib.sha256(request.encode()).hexdigest()
     prior = db.execute(
-        "SELECT fingerprint, status, record FROM retries WHERE caller=? AND key=?", (caller, key)
+        "SELECT fingerprint, status, record, legacy FROM retries WHERE caller=? AND key=?", (caller, key)
     ).fetchone()
     if prior:
+        original, response = json.loads(zlib.decompress(base64.b64decode(prior["record"])))
         if prior["fingerprint"] != fingerprint:
-            raise ApiError(409, "idempotency_key_reuse")
-        record = zlib.decompress(base64.b64decode(prior["record"]))
-        return prior["status"], json.loads(record)[1]
+            # Stage 1 refused ecosystem fields. Its journal retains such bodies
+            # as raw bytes, even when Stage 2 can now parse the same request.
+            if not prior["legacy"] or len(original) != 4 or original[3]:
+                raise ApiError(409, "idempotency_key_reuse")
+            try:
+                old, _ = validation.validate(original[0], base64.b64decode(original[2]), {})
+            except ApiError:
+                raise ApiError(409, "idempotency_key_reuse") from None
+            if _json([original[0], original[1], old]) != request:
+                raise ApiError(409, "idempotency_key_reuse")
+        return prior["status"], response
 
     # A state refusal rolls back any partial work, but is itself a durable reply.
     db.execute("SAVEPOINT change")
     try:
-        status, response = _apply(db, op, ident, body, today)
+        status, response = _apply(db, op, ident, body, today, team)
     except ApiError as error:
         db.execute("ROLLBACK TO change")
         status, response = error.response()
     else:
-        if op not in ("tokens", "plans", "releases") or body["day"] != today:
+        if op not in ("tokens", "plans", "releases", "freezes", "yanks") or body["day"] != today:
             _summary = None
     db.execute("RELEASE change")
     return _remember(db, caller, key, request, fingerprint, status, response)
@@ -190,7 +209,7 @@ def _remember(db, caller, key, request, fingerprint, status, response):
     # replace an earlier successful response or change the original refusal.
     data = ("[" + request + "," + json.dumps(response, separators=(",", ":")) + "]").encode()
     record = base64.b64encode(zlib.compress(data, 1)).decode()
-    db.execute("INSERT OR IGNORE INTO retries VALUES (?, ?, ?, ?, ?)",
+    db.execute("INSERT OR IGNORE INTO retries VALUES (?, ?, ?, ?, ?, 0)",
                (caller, key, fingerprint, status, record))
     return status, response
 
@@ -214,7 +233,28 @@ def _refuse(db, caller, key, op, ident, raw, query, error):
 
 # The transfer format is a versioned, checksummed stream of data rows. Never
 # execute supplied SQL, deserialize a database file or load Python objects.
-_FORMAT = "exposure-stage-1/v1"
+_FORMAT = "exposure-stage-2/v1"
+_LEGACY = "exposure-stage-1/v1"
+
+
+def _upgrade(rows):
+    """Map the Stage 1 table layout to Stage 2 without rewriting any reply."""
+    if not isinstance(rows, list) or len(rows) != 10 or not all(type(t) is list for t in rows):
+        raise ValueError
+    rows[4] = [["plain", name, v, day, version_id(v), None] for name, v, day in rows[4]]
+    rows[5] = [[aid, "plain", *fields] for aid, *fields in rows[5]]
+    rows[6] = [[dep, "plain", name, v] for dep, name, v in rows[6]]
+    rows[-1] = [[*entry, 1] for entry in rows[-1]]
+    rows.insert(-1, [])  # No freezes before the upgrade.
+
+
+def _legacy_response(value):
+    """Project a replay to the original shape for comparison only."""
+    if isinstance(value, list):
+        return [_legacy_response(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _legacy_response(v) for k, v in value.items() if k != "ecosystem"}
+    return value
 
 
 def _columns(db, table):
@@ -235,7 +275,7 @@ def _export(db):
     digest = hashlib.sha256(payload.encode()).hexdigest()
     # This local index is only an optimization. An export can also be restored
     # on a fresh instance, where the history will be independently checked.
-    db.execute("INSERT OR IGNORE INTO verified_exports VALUES (?)", (digest,))
+    db.execute("INSERT OR IGNORE INTO verified_exports VALUES (?)", (_FORMAT + ":" + digest,))
     return {"format": _FORMAT, "data": payload, "sha256": digest}
 
 
@@ -249,7 +289,11 @@ def _check_history(db, rows):
     reset, _ = validation.validate("reset", initial.encode(), {})
     _reset(db, reset)
     today = 0
-    for caller, key, fingerprint, status, record in rows[-1]:
+    modern = False
+    for caller, key, fingerprint, status, record, legacy in rows[-1]:
+        if type(legacy) is not int or legacy not in (0, 1) or (legacy and modern):
+            raise ValueError
+        modern = not legacy
         if not isinstance(key, str) or not 1 <= len(key) <= 200:
             raise ValueError
         request, expected = json.loads(zlib.decompress(base64.b64decode(record, validate=True)))
@@ -258,7 +302,7 @@ def _check_history(db, rows):
         if not isinstance(request, list) or len(request) not in (3, 4):
             raise ValueError
         op, ident, body = request[:3]
-        if op not in validation.BODY_VALIDATORS:
+        if op not in validation.BODY_VALIDATORS or (legacy and op in ("yanks", "freezes")):
             raise ValueError
         if op in ("scans", "changes", "exploited"):
             if not isinstance(ident, str) or not ident:
@@ -278,9 +322,13 @@ def _check_history(db, rows):
         try:
             _authorize(db, op, ident, caller, actor[0])
             body, _ = validation.validate(op, raw, query)
+            if legacy and ("ecosystem" in body or any("ecosystem" in p for p in body.get("packages", []))):
+                raise ApiError(422, "validation_failed")
             if len(request) == 4:
                 raise ValueError
-            actual, response = _apply(db, op, ident, body, today)
+            actual, response = _apply(db, op, ident, body, today, actor[0])
+            if legacy:
+                response = _legacy_response(response)
             today = body["day"]
         except ApiError as error:
             db.execute("ROLLBACK TO replay")
@@ -298,7 +346,7 @@ def _check_history(db, rows):
 
 def _restore(db, body):
     try:
-        if set(body) != {"format", "data", "sha256"} or body["format"] != _FORMAT:
+        if set(body) != {"format", "data", "sha256"} or body["format"] not in (_FORMAT, _LEGACY):
             raise ValueError
         payload = body["data"]
         if not isinstance(payload, str) or hashlib.sha256(payload.encode()).hexdigest() != body["sha256"]:
@@ -309,13 +357,15 @@ def _restore(db, body):
         if not unpacker.eof or unpacker.unused_data:
             raise ValueError
         rows = json.loads(raw)
+        if body["format"] == _LEGACY:
+            _upgrade(rows)
         if type(rows) is not list or len(rows) != len(_TABLES) or len(rows[0]) != 1:
             raise ValueError
         for table, records in zip(_TABLES, rows):
             count = len(_columns(db, table))
             if type(records) is not list or any(type(r) is not list or len(r) != count for r in records):
                 raise ValueError
-        digest = body["sha256"]
+        digest = body["format"] + ":" + body["sha256"]
         if not db.execute("SELECT 1 FROM verified_exports WHERE digest=?", (digest,)).fetchone():
             _check_history(db, rows)
             db.execute("INSERT INTO verified_exports VALUES (?)", (digest,))
@@ -325,7 +375,7 @@ def _restore(db, body):
             params = ",".join(["?"] * count)
             db.executemany(f"INSERT INTO {table} VALUES ({params})", records)
     except (ValueError, TypeError, AttributeError, OverflowError, RecursionError,
-            KeyError, ApiError, zlib.error, sqlite3.Error):
+            KeyError, IndexError, ApiError, zlib.error, sqlite3.Error):
         raise ApiError(422, "validation_failed") from None
 
 
@@ -353,7 +403,7 @@ def handle(op, ident, token, key, raw, query):
             return _refuse(db, caller, key, op, ident, raw, query, error)
         today = int(db.execute("SELECT day FROM clock").fetchone()[0])
         if op in validation.BODY_VALIDATORS:
-            return _write(db, caller, key, op, ident, body, today)
+            return _write(db, caller, key, op, ident, body, today, team)
         if op == "exposures" and "deployment_id" in query:
             _deployment_access(db, query["deployment_id"], team)
         if op == "summary":

@@ -34,12 +34,12 @@ class HttpTests(unittest.TestCase):
         self.start()
         self.request("/_test/reset", RESET, status=204)
 
-    def start(self):
+    def start(self, server=Path(__file__).with_name('server.py')):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
         self.process = subprocess.Popen(
-            [sys.executable, "-B", str(Path(__file__).with_name("server.py"))],
+            [sys.executable, "-B", str(server)],
             env=dict(os.environ, DB_PATH=self.path, PORT=str(self.port)),
             stderr=subprocess.DEVNULL,
         )
@@ -107,7 +107,7 @@ class HttpTests(unittest.TestCase):
                 self.request("/_test/import", snapshot, status=204)
             self.assertEqual(self.request(path, scan, "new", "x", 409), refused)
             replay = self.request(path, dict(reversed(list(scan.items()))), "new", "ok")
-            self.assertEqual(replay["deployment"]["packages"], [package])
+            self.assertEqual(replay["deployment"]["packages"], [dict(package, ecosystem="plain")])
             self.assertEqual(self.request("/deployments/d")["deployment"]["packages"], [])
             self.request(path, dict(scan, day=0), "new", "ok", 409, "idempotency_key_reuse")
             self.request(path, dict(scan, day=False), "new", "ok", 422, "validation_failed")
@@ -122,7 +122,7 @@ class HttpTests(unittest.TestCase):
     def test_plan_target_windows_deadline_and_read_only_inventory(self):
         for version in ("1.9.0", "1.10.0", "1.11.0", "2.0.0"):
             self.request("/releases", dict(package="p", version=version, day=0), "f", version, 201)
-        scan = {"packages": [{"package": "p", "version": "1.9.0"}], "day": 0}
+        scan = {"packages": [{"ecosystem": "plain", "package": "p", "version": "1.9.0"}], "day": 0}
         for dep in "de":
             self.request(f"/deployments/{dep}/scans", scan, "s", dep)
         self.request("/advisories/A/exploited", {"day": 0}, "f", "early", 404, "not_found")
@@ -138,7 +138,7 @@ class HttpTests(unittest.TestCase):
         body = {"day": 7, "slots": 1000}
         result = self.request("/plans", body, "o", "p", 201)
         self.assertEqual(result["plan"]["upgrades"], [
-            {"deployment_id": "d", "package": "p", "version": "1.11.0"}])
+            {"deployment_id": "d", "ecosystem": "plain", "package": "p", "version": "1.11.0"}])
         self.assertEqual(self.request("/summary")["overdue"], 0)
         self.assertEqual(self.request("/deployments/d")["deployment"]["packages"], scan["packages"])
         self.request("/plans", body, "o", "dup", 409, "already_planned")
@@ -188,6 +188,101 @@ class HttpTests(unittest.TestCase):
             self.request("/releases", valid, "new-feed", "unused", 201)
             self.request("/releases", invalid, "new-feed", "unused", 422, "validation_failed")
             self.request("/releases", valid, "new-feed", "unused", 201)
+
+    def test_shared_targets_yanks_and_inclusive_freezes(self):
+        for dep in "de":
+            self.request(f"/deployments/{dep}/changes", {"day": 0, "windows": list(range(7))},
+                         "o", "change-" + dep)
+        packages = []
+        for eco, old, alias, new in [
+            ("plain", "1.0.0", "1.0.0", "2.0.0"),
+            ("heron", "1", "1.0", "2.0"),
+            ("wren", "1.0.0", "1.0.0+x", "2.0.0+build"),
+            ("crane", "1", "1-00", "2-0"),
+        ]:
+            item = {"ecosystem": eco, "package": "libz"}
+            for version in (old, new):
+                self.request("/releases", dict(item, day=0, version=version), "f", eco + version, 201)
+            self.request("/advisories", dict(item, day=0, advisory_id=eco, likelihood=0,
+                         severity=95 if eco == "heron" else 40, ranges=[dict(introduced=None, fixed=new)]),
+                         "f", eco, 201)
+            packages.append(dict(item, version=alias))
+        for dep in "de":
+            self.request(f"/deployments/{dep}/scans", dict(day=0, packages=packages), "s", dep)
+        self.assertEqual(len(self.request("/exposures?ecosystem=wren")["exposures"]), 2)
+
+        def plan(day, slots):
+            return self.request("/plans", dict(day=day, slots=slots), "o", f"plan-{day}", 201)["plan"]["upgrades"]
+
+        first = plan(0, 1)
+        self.assertEqual([(u["deployment_id"], u["ecosystem"], u["version"]) for u in first],
+                         [("d", "heron", "2.0"), ("e", "heron", "2.0")])
+        self.assertEqual(len(plan(1, 5)), 8)
+        freeze = {"deployment_id": "d", "from": 2, "until": 3, "day": 1}
+        self.request("/freezes", freeze, "two", "other", 404, "not_found")
+        self.request("/freezes", freeze, "one", "own", 201)
+        self.request("/freezes", dict(freeze, until=1), "o", "bad", 422, "validation_failed")
+        yank = dict(day=1, ecosystem="heron", package="libz", version="2.0.0")
+        self.assertEqual(self.request("/yanks", yank, "f", "y")["yank"]["version"], "2.0")
+        self.request("/yanks", yank, "f", "y2", 409, "already_yanked")
+        self.request("/yanks", dict(yank, version="1.0"), "f", "old")
+        self.request("/deployments/e/scans", dict(day=1, packages=packages), "s", "yanked")
+        self.request("/releases", dict(yank, version="3"), "f", "later", 201)
+        for day in [2, 3]:
+            upgrades = plan(day, 10)
+            self.assertEqual({u["deployment_id"] for u in upgrades}, {"e"})
+            self.assertEqual(len(upgrades), 4)
+            self.assertEqual([u["version"] for u in upgrades if u["ecosystem"] == "heron"], ["3"])
+            if day == 2:
+                snapshot = self.request("/_test/export")
+                self.stop()
+                self.path += ".restored"
+                self.start()
+                self.request("/_test/import", snapshot, status=204)
+                self.request("/freezes", freeze, "one", "own", 201)
+                self.request("/yanks", yank, "f", "y")
+        self.assertEqual(len(plan(4, 4)), 7)
+        self.assertEqual(self.request("/summary")["open_exposures"], 8)
+
+    def test_stage_one_upgrade_and_exact_historical_replays(self):
+        old_server = Path(__file__).resolve().parents[1] / "stage-1" / "server.py"
+        if not old_server.is_file():
+            self.skipTest("This migration test uses the accepted sibling service")
+        self.stop()
+        self.path += ".old"
+        self.start(old_server)
+        self.request("/_test/reset", RESET, status=204)
+        item = {"package": "p", "version": "1.0.0"}
+        records = [
+            ("/releases", dict(item, day=0, ecosystem="plain"), "f", "invalid", 422),
+            ("/releases", dict(item, day=0), "f", "r1", 201),
+            ("/releases", dict(item, day=0, version="2.0.0"), "f", "r2", 201),
+            ("/deployments/d/scans", dict(day=0, packages=[item]), "s", "scan", 200),
+            ("/advisories", dict(advisory_id="legacy", package="p", severity=90, likelihood=100,
+                                 day=1, ranges=[dict(introduced=None, fixed="2.0.0")]), "f", "adv", 201),
+            ("/plans", dict(day=7, slots=1), "o", "plan", 201),
+            ("/tokens", dict(day=8, role="scanner", token="rotated"), "o", "rotate", 200),
+        ]
+        expected = [self.request(*args) for args in records]
+        self.assertEqual(len(expected[-2]["plan"]["upgrades"]), 1)
+        snapshot = self.request("/_test/export")
+        for generation in (1, 2):
+            self.stop()
+            self.path += ".fresh"
+            self.start()
+            self.request("/_test/import", snapshot, status=204)
+            for (path, body, token, key, status), original in zip(records, expected):
+                actual = self.request(path, body, "rotated" if token == "s" else token, key, status)
+                self.assertEqual(actual, original)
+            exposure = self.request("/exposures?ecosystem=plain")["exposures"][0]
+            self.assertEqual((exposure["ecosystem"], exposure["fix_by"]), ("plain", 8))
+            if generation == 1:
+                self.request("/freezes", {"day": 9, "deployment_id": "d", "from": 9, "until": 14},
+                             "one", "new-freeze", 201)
+                snapshot = self.request("/_test/export")
+        self.assertEqual(self.request("/summary")["day"], 9)
+        self.assertEqual(self.request("/plans", dict(day=14, slots=1), "o", "frozen", 201)
+                         ["plan"]["upgrades"], [])
 
     def test_concurrent_plan_and_replay(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:

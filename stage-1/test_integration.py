@@ -163,6 +163,32 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("/summary")["day"], 8)
         self.assertEqual(self.request("/deployments/d")["deployment"]["packages"], scan["packages"])
 
+    def test_first_validation_refusal_reserves_key_across_restart_and_transfer(self):
+        invalid = {"package": "p", "version": "01.2.3", "day": 8}
+        valid = dict(invalid, version="1.2.3")
+        refused = self.request("/releases", invalid, "f", "same-key", 422, "validation_failed")
+        self.request("/releases", valid, "f", "same-key", 409, "idempotency_key_reuse")
+        self.request("/releases", b"{", "f", "malformed", 422, "validation_failed")
+        self.assertEqual(self.request("/summary")["day"], 0)
+        self.request("/tokens", {"day": 1, "role": "feed", "token": "new-feed"}, "o", "same-key")
+        snapshot = self.request("/_test/export")
+        for fresh in (False, True):
+            self.stop()
+            if fresh:
+                self.path += ".fresh"
+            self.start()
+            if fresh:
+                self.request("/_test/import", snapshot, status=204)
+            self.assertEqual(self.request("/releases", invalid, "new-feed", "same-key", 422), refused)
+            for key in ("same-key", "malformed"):
+                self.request("/releases", b"!", "new-feed", key, 422, "validation_failed")
+                self.request("/releases", valid, "new-feed", key, 409, "idempotency_key_reuse")
+                self.request("/plans", {"slots": 0, "day": 8}, "new-feed", key, 403, "forbidden")
+            self.assertEqual(self.request("/summary")["day"], 1)
+            self.request("/releases", valid, "new-feed", "unused", 201)
+            self.request("/releases", invalid, "new-feed", "unused", 422, "validation_failed")
+            self.request("/releases", valid, "new-feed", "unused", 201)
+
     def test_concurrent_plan_and_replay(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
             def plan(key):

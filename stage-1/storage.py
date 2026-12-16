@@ -118,17 +118,16 @@ def _deployment_access(db, ident, team):
         raise ApiError(404, "not_found")
 
 
-def _authorize(db, op, token):
+def _authenticate(db, token):
     row = db.execute("SELECT caller, team_id FROM callers WHERE token=?", (_json(token),)).fetchone()
     if not row:
         raise ApiError(401, "unauthenticated")
-    caller, team = row
+    return row
+
+
+def _authorize(db, op, ident, caller, team):
     if op not in _PERMISSIONS["team" if team is not None else caller]:
         raise ApiError(403, "forbidden")
-    return caller, team
-
-
-def _check_path(db, op, ident, team):
     if op in ("deployment", "changes", "scans"):
         _deployment_access(db, ident, team)
     elif op in ("advisory", "exploited"):
@@ -157,7 +156,7 @@ def _apply(db, op, ident, body, today):
     return result
 
 
-def _write(db, caller, key, op, ident, body, today, path_error=None):
+def _write(db, caller, key, op, ident, body, today):
     global _summary
     if not key or len(key) > 200:
         raise ApiError(422, "validation_failed")
@@ -167,8 +166,6 @@ def _write(db, caller, key, op, ident, body, today, path_error=None):
         "SELECT fingerprint, status, record FROM retries WHERE caller=? AND key=?", (caller, key)
     ).fetchone()
     if prior:
-        if path_error:
-            raise path_error
         if prior["fingerprint"] != fingerprint:
             raise ApiError(409, "idempotency_key_reuse")
         record = zlib.decompress(base64.b64decode(prior["record"]))
@@ -177,8 +174,6 @@ def _write(db, caller, key, op, ident, body, today, path_error=None):
     # A state refusal rolls back any partial work, but is itself a durable reply.
     db.execute("SAVEPOINT change")
     try:
-        if path_error:
-            raise path_error
         status, response = _apply(db, op, ident, body, today)
     except ApiError as error:
         db.execute("ROLLBACK TO change")
@@ -187,13 +182,34 @@ def _write(db, caller, key, op, ident, body, today, path_error=None):
         if op not in ("tokens", "plans", "releases") or body["day"] != today:
             _summary = None
     db.execute("RELEASE change")
-    # Keep both sides of the operation, in insertion order, as the complete
-    # history of scans, changes, releases, plans, token rotations and refusals.
+    return _remember(db, caller, key, request, fingerprint, status, response)
+
+
+def _remember(db, caller, key, request, fingerprint, status, response):
+    # Keep both sides of each operation in order. An invalid retry must never
+    # replace an earlier successful response or change the original refusal.
     data = ("[" + request + "," + json.dumps(response, separators=(",", ":")) + "]").encode()
     record = base64.b64encode(zlib.compress(data, 1)).decode()
-    db.execute("INSERT INTO retries VALUES (?, ?, ?, ?, ?)",
+    db.execute("INSERT OR IGNORE INTO retries VALUES (?, ?, ?, ?, ?)",
                (caller, key, fingerprint, status, record))
     return status, response
+
+
+def _refuse(db, caller, key, op, ident, raw, query, error):
+    if op not in validation.BODY_VALIDATORS or not key or len(key) > 200:
+        raise error
+    # A valid body on an unknown path may be retried after publication. Give
+    # it the same canonical identity it will have once the path exists.
+    try:
+        body, _ = validation.validate(op, raw, query)
+    except ApiError:
+        # Invalid JSON cannot be canonicalized. Preserve the original bytes
+        # and query so a fresh instance can verify the refusal during import.
+        request = _json([op, ident, base64.b64encode(raw).decode(), query])
+    else:
+        request = _json([op, ident, body])
+    fingerprint = hashlib.sha256(request.encode()).hexdigest()
+    return _remember(db, caller, key, request, fingerprint, *error.response())
 
 
 # The transfer format is a versioned, checksummed stream of data rows. Never
@@ -239,22 +255,31 @@ def _check_history(db, rows):
         request, expected = json.loads(zlib.decompress(base64.b64decode(record, validate=True)))
         if hashlib.sha256(_json(request).encode()).hexdigest() != fingerprint:
             raise ValueError
-        op, ident, body = request
+        if not isinstance(request, list) or len(request) not in (3, 4):
+            raise ValueError
+        op, ident, body = request[:3]
         if op not in validation.BODY_VALIDATORS:
             raise ValueError
         if op in ("scans", "changes", "exploited"):
-            if not isinstance(ident, str) or not validation.ID_PATTERN.fullmatch(ident):
+            if not isinstance(ident, str) or not ident:
                 raise ValueError
         elif ident is not None:
             raise ValueError
-        token = db.execute("SELECT token FROM callers WHERE caller=?", (caller,)).fetchone()
-        if not token:
+        actor = db.execute("SELECT team_id FROM callers WHERE caller=?", (caller,)).fetchone()
+        if not actor:
             raise ValueError
-        _, team = _authorize(db, op, json.loads(token[0]))
-        body, _ = validation.validate(op, _json(body).encode(), {})
+        if len(request) == 4:
+            raw, query = base64.b64decode(body, validate=True), request[3]
+            if not isinstance(query, dict):
+                raise ValueError
+        else:
+            raw, query = _json(body).encode(), {}
         db.execute("SAVEPOINT replay")
         try:
-            _check_path(db, op, ident, team)
+            _authorize(db, op, ident, caller, actor[0])
+            body, _ = validation.validate(op, raw, query)
+            if len(request) == 4:
+                raise ValueError
             actual, response = _apply(db, op, ident, body, today)
             today = body["day"]
         except ApiError as error:
@@ -320,25 +345,15 @@ def handle(op, ident, token, key, raw, query):
             _summary = None
             return 204, None
 
-        caller, team = _authorize(db, op, token)
-        path_error = None
+        caller, team = _authenticate(db, token)
         try:
-            _check_path(db, op, ident, team)
-        except ApiError as error:
-            # A feed can flag an unknown advisory before it is published.
-            # Remember a well-formed refused write for later retries, keeping
-            # path errors ahead of body, key and clock errors in all cases.
-            if (op not in validation.BODY_VALIDATORS or not key or len(key) > 200
-                    or not validation.ID_PATTERN.fullmatch(ident)):
-                raise
-            path_error = error
-        try:
+            _authorize(db, op, ident, caller, team)
             body, query = validation.validate(op, raw, query)
         except ApiError as error:
-            raise path_error or error
+            return _refuse(db, caller, key, op, ident, raw, query, error)
         today = int(db.execute("SELECT day FROM clock").fetchone()[0])
         if op in validation.BODY_VALIDATORS:
-            return _write(db, caller, key, op, ident, body, today, path_error)
+            return _write(db, caller, key, op, ident, body, today)
         if op == "exposures" and "deployment_id" in query:
             _deployment_access(db, query["deployment_id"], team)
         if op == "summary":

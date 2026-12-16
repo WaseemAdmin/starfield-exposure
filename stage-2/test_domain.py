@@ -15,11 +15,12 @@ class DomainTests(unittest.TestCase):
         self.db.executescript("""
             CREATE TABLE deployments(deployment_id TEXT PRIMARY KEY, team_id TEXT,
                 criticality INTEGER, windows TEXT, last_scan_day TEXT);
-            CREATE TABLE releases(package TEXT, version TEXT, day TEXT, PRIMARY KEY(package,version));
-            CREATE TABLE advisories(advisory_id TEXT PRIMARY KEY, package TEXT, ranges TEXT,
-                severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT);
-            CREATE TABLE packages(deployment_id TEXT, package TEXT, version TEXT,
-                PRIMARY KEY(deployment_id,package));
+            CREATE TABLE releases(ecosystem TEXT, package TEXT, version TEXT, day TEXT,
+                version_id TEXT, yanked_day TEXT, PRIMARY KEY(ecosystem,package,version_id));
+            CREATE TABLE advisories(advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT,
+                ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT);
+            CREATE TABLE packages(deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT,
+                PRIMARY KEY(deployment_id,ecosystem,package));
             CREATE TABLE exposures(deployment_id TEXT, advisory_id TEXT, opened_day TEXT,
                 fix_by TEXT, PRIMARY KEY(deployment_id,advisory_id));
             INSERT INTO deployments VALUES ('d','t',3,'[0,3]',NULL),
@@ -75,10 +76,13 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(initial["packages"], [])
         packages = [{"package": p, "version": "0.0.0"} for p in ("z", "p")]
         for p in packages:
-            self.assertEqual(self.call("releases", **p)["release"], {**p, "day": 0})
+            self.assertEqual(self.call("releases", **p)["release"],
+                             {**p, "day": 0, "ecosystem": "plain"})
         self.conflict("already_released", self.call, "releases", **packages[0])
         previous = self.call("scans", "d", packages=packages)
-        self.assertEqual(previous["deployment"]["packages"], packages[::-1])
+        self.assertEqual(previous["deployment"]["packages"],
+                         [{**p, "ecosystem": "plain"} for p in packages[::-1]])
+        self.assertNotIn("ecosystem", packages[0])
         self.publish("a")
         self.conflict("already_exists", self.publish, "a", 10)
         self.conflict("unknown_release", self.call, "scans", "d", 2, packages=[
@@ -107,7 +111,8 @@ class DomainTests(unittest.TestCase):
                 "exploited_open": 1, "risk": risk,
             })
             self.assertEqual(self.call("exposures", day=day + delta)["exposures"], [{
-                "deployment_id": "d", "advisory_id": "a", "package": "p", "version": "0.0.0",
+                "deployment_id": "d", "advisory_id": "a", "ecosystem": "plain",
+                "package": "p", "version": "0.0.0",
                 "opened_day": day, "fix_by": day + 7, "exploited": True, "overdue": late,
             }])
 
@@ -128,6 +133,87 @@ class DomainTests(unittest.TestCase):
         final = self.call("exposures", team="t", query={"limit": 1, "after": ("d2", "9")})
         self.assertEqual(final["exposures"][0]["advisory_id"], "90")
         self.assertFalse(final["has_more"])
+
+    def test_alias_release_yank_and_scan_spellings(self):
+        for ecosystem, released, alias in [
+            ("wren", "1.2.3-rc.2+origin", "1.2.3-rc.2+rescan"),
+            ("heron", "1.2", "0!1.2.0"),
+            ("crane", "001a0-00", "1a"),
+        ]:
+            with self.subTest(ecosystem=ecosystem):
+                original = {"ecosystem": ecosystem, "package": "p", "version": released}
+                other = {**original, "version": alias}
+                self.conflict("unknown_release", self.call, "yanks", **other)
+                self.assertEqual(self.call("releases", **original)["release"], {**original, "day": 0})
+                self.conflict("already_released", self.call, "releases", **other)
+                self.assertEqual(self.call("yanks", **other)["yank"], {**original, "day": 0})
+                self.conflict("already_yanked", self.call, "yanks", **original)
+                self.conflict("already_released", self.call, "releases", **other)
+                self.assertEqual(self.call("scans", "d", packages=[other])["deployment"]["packages"],
+                                 [other])
+        self.call("releases", package="p", version="1.2.3")
+        self.assertEqual(self.call("yanks", day=8, package="p", version="1.2.3"), {
+            "yank": {"ecosystem": "plain", "package": "p", "version": "1.2.3", "day": 8}
+        })
+        self.assertEqual(self.db.execute(
+            "SELECT yanked_day FROM releases WHERE ecosystem='plain'"
+        ).fetchone()[0], "8")
+
+    def test_mixed_ecosystems_and_filtered_pages(self):
+        entries = [{"ecosystem": eco, "package": "p", "version": version} for eco, version in [
+            ("wren", "1.0.0+meta"), ("plain", "1.0.0"), ("heron", "1"), ("crane", "1~rc")
+        ]]
+        for entry in entries:
+            self.call("releases", **entry)
+        self.publish("plain")
+        for dep in ("d", "d1", "d2"):
+            scanned = self.call("scans", dep, day=1, packages=entries)["deployment"]
+            self.assertEqual(scanned["packages"], entries[::-1])
+        for eco in ("heron", "wren", "crane"):
+            advisory = self.call("advisories", day=2, ecosystem=eco, advisory_id=eco, package="p",
+                                 ranges=[{"introduced": None, "fixed": None}],
+                                 severity=30, likelihood=1)["advisory"]
+            self.assertEqual(advisory["ecosystem"], eco)
+        self.assertEqual(self.call("summary", day=2)["open_exposures"], 12)
+        query = {"ecosystem": "heron", "limit": 1}
+        first = self.call("exposures", day=2, team="t", query=query)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["exposures"][0]["deployment_id"], "d")
+        self.assertEqual(first["exposures"][0]["version"], "1")
+        last = self.call("exposures", day=2, team="t", query={**query, "after": ("d", "heron")})
+        self.assertFalse(last["has_more"])
+        self.assertEqual(last["exposures"][0]["deployment_id"], "d2")
+        self.call("scans", "d", day=3, packages=entries[:1])
+        rows = self.call("exposures", day=3, query={"limit": 50, "deployment_id": "d"})["exposures"]
+        self.assertEqual([(r["ecosystem"], r["version"]) for r in rows], [("wren", "1.0.0+meta")])
+
+    def test_alias_bounds_and_unchanged_deadline(self):
+        entry = {"ecosystem": "heron", "package": "p"}
+        for version in ("1", "2"):
+            self.call("releases", **entry, version=version)
+        ranges = [{"introduced": "0!1.0", "fixed": "2.0.0.0"}]
+        self.call("advisories", **entry, ranges=ranges, advisory_id="A", severity=90, likelihood=0)
+        self.assertEqual(self.call("advisory", "A")["advisory"]["ranges"], ranges)
+        for day, spelling in [(1, "1.0"), (5, "0!1")]:
+            self.call("scans", "d", day, packages=[{**entry, "version": spelling}])
+            row, = self.call("exposures", day=day)["exposures"]
+            self.assertEqual((row["opened_day"], row["fix_by"], row["version"]), (1, 8, spelling))
+        self.call("scans", "d", 6, packages=[{**entry, "version": "2.0"}])
+        self.assertEqual(self.call("exposures", day=6)["exposures"], [])
+
+    def test_identical_text_uses_the_packages_order(self):
+        entries = [{"ecosystem": eco, "package": "p", "version": "1"}
+                   for eco in ("heron", "crane")]
+        self.call("releases", **entries[0])
+        self.conflict("unknown_release", self.call, "scans", "d", packages=entries)
+        self.call("releases", **entries[1])
+        self.call("scans", "d", packages=entries)
+        for eco in ("heron", "crane"):
+            self.call("advisories", ecosystem=eco, package="p", advisory_id=eco,
+                      severity=95, likelihood=50, ranges=[{"introduced": None, "fixed": "1.0"}])
+        # Heron pads the release, whereas Crane compares the dot as another run.
+        row, = self.call("exposures")["exposures"]
+        self.assertEqual(row["ecosystem"], "crane")
 
 
 if __name__ == "__main__":

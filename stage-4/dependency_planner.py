@@ -47,20 +47,20 @@ class _Package:
                     limits[parent] = limits.get(parent, -1) & ~rejected
         self.reverse.clear()
 
-    def closing_targets(self, current):
-        if current not in self.fixes:
+    def closing_targets(self, current, accepted):
+        if (current, accepted) not in self.fixes:
             masks = self.targets.masks
-            active = masks[current]
-            self.fixes[current] = sum(
+            active = self.targets.active_mask(current, accepted)
+            self.fixes[current, accepted] = sum(
                 1 << i for i in self.targets.allowed
                 if i > current and active & ~masks[i]
             ) if active else 0
-        return self.fixes[current]
+        return self.fixes[current, accepted]
 
-    def rank(self, wait, penalties):
-        signature = wait, tuple(penalties)
+    def rank(self, wait, penalties, accepted):
+        signature = wait, tuple(penalties), accepted
         if signature not in self.ranks:
-            self.ranks[signature] = self.targets._rank(wait, penalties)
+            self.ranks[signature] = self.targets._rank(wait, penalties, accepted)
         return self.ranks[signature]
 
 
@@ -77,7 +77,7 @@ def _catalog(db):
     owners = {}
     for eco, name, aid, ranges, severity, exploited, likelihood in db.execute(
         "SELECT ecosystem, package, advisory_id, ranges, severity, exploited_day IS NOT NULL, "
-        "likelihood FROM advisories ORDER BY advisory_id"
+        "likelihood FROM advisories WHERE withdrawn_day IS NULL ORDER BY advisory_id"
     ):
         advisories[eco, name].append((aid, ranges, severity, exploited, likelihood))
         owners[aid] = eco, name
@@ -97,7 +97,7 @@ def _catalog(db):
 
 
 class _Deployment:
-    def __init__(self, ident, criticality, wait, installed, catalog, penalties):
+    def __init__(self, ident, criticality, wait, installed, catalog, penalties, accepted):
         self.ident = ident
         self.criticality = criticality
         self.catalog = catalog
@@ -116,8 +116,9 @@ class _Deployment:
             # if yanked or if an unrelated requirement is already broken.
             self.domains[p] = choices | (1 << index)
             if choices:
-                self.costs[p], self.order[p] = pkg.rank(wait, penalties.get((ident, p), ()))
-                fixes = choices & pkg.closing_targets(index)
+                ignored = accepted.get((ident, p), frozenset())
+                self.costs[p], self.order[p] = pkg.rank(wait, penalties.get((ident, p), ()), ignored)
+                fixes = choices & pkg.closing_targets(index, ignored)
                 if fixes:
                     self.roots[p] = fixes
         self.initial = self.domains
@@ -253,6 +254,7 @@ def _eligible(db, day, catalog, owners):
         if dep not in frozen and day % 7 in windows:
             available[dep] = criticality, min((w - day) % 7 or 7 for w in windows)
 
+    accepted = planner.accepted_advisories(db, day, owners)
     penalties = defaultdict(list)
     horizon = str(day + 6)
     # Group identical histories before decoding them. Large deployments often
@@ -269,7 +271,7 @@ def _eligible(db, day, catalog, owners):
                 history = defaultdict(list)
                 for aid, fix_by in json.loads(rows):
                     late = min(wait, day + wait - 1 - int(fix_by))
-                    if late > 0:
+                    if late > 0 and aid in owners:
                         history[owners[aid]].append((aid, late))
                 histories[rows, wait] = history
             for p, entries in histories[rows, wait].items():
@@ -288,13 +290,16 @@ def _eligible(db, day, catalog, owners):
         if not installed[dep]:
             continue
         signature = wait, tuple(sorted(
-            (p, i, tuple(penalties.get((dep, p), ()))) for p, i in installed[dep].items()
+            (p, i, tuple(penalties.get((dep, p), ())), accepted.get((dep, p), frozenset()))
+            for p, i in installed[dep].items()
         ))
         if signature not in profiles:
-            profile = _Deployment(dep, criticality, wait, installed[dep], catalog, penalties)
+            profile = _Deployment(dep, criticality, wait, installed[dep], catalog, penalties, accepted)
             # Different deadline profiles can rank releases in identical
-            # order. In that case the search agrees but the gains may differ.
-            ordering = tuple((p, i, tuple(profile.order.get(p, ()))) for p, i, _ in signature[1])
+            # order. Accepted risks can still change which targets close
+            # an eligible exposure, even when every release has equal cost.
+            ordering = tuple((p, i, tuple(profile.order.get(p, ())), profile.roots.get(p, 0))
+                             for p, i, _, _ in signature[1])
             profile.proposals = searches.setdefault(ordering, {})
             profiles[signature] = profile
         instance = copy(profiles[signature])

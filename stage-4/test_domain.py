@@ -20,7 +20,9 @@ class DomainTests(unittest.TestCase):
                 version_id TEXT, yanked_day TEXT, requires TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY(ecosystem,package,version_id));
             CREATE TABLE advisories(advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT,
-                ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT);
+                ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT,
+                amended_day TEXT, withdrawn_day TEXT);
+            CREATE TABLE acceptances(deployment_id TEXT, advisory_id TEXT, start_day TEXT, until_day TEXT);
             CREATE TABLE packages(deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT,
                 PRIMARY KEY(deployment_id,ecosystem,package));
             CREATE TABLE exposures(deployment_id TEXT, advisory_id TEXT, opened_day TEXT,
@@ -33,7 +35,7 @@ class DomainTests(unittest.TestCase):
         if op not in {"summary", "deployment", "advisory", "exposures"}:
             body["day"] = day
         status, data = execute(self.db, op, ident, body, query or {"limit": 100}, team, day)
-        self.assertEqual(status, 201 if op in {"releases", "advisories"} else 200)
+        self.assertEqual(status, 201 if op in {"releases", "advisories", "acceptances"} else 200)
         return data
 
     def publish(self, aid, severity=90, day=0, bounds=((None, None),)):
@@ -116,8 +118,76 @@ class DomainTests(unittest.TestCase):
                 "deployment_id": "d", "advisory_id": "a", "ecosystem": "plain",
                 "package": "p", "version": "0.0.0",
                 "opened_day": day, "fix_by": day + 7, "exploited": True, "overdue": late,
-                "via": ["p"],
+                "via": ["p"], "accepted_until": None,
             }])
+
+    def test_amendment_continuity_and_same_day_reopening(self):
+        for version in ("1.0.0", "2.0.0", "3.0.0"):
+            self.call("releases", package="p", version=version)
+        for dep, version in zip(("d", "d1", "d2"), ("1.0.0", "2.0.0", "3.0.0")):
+            self.scan(1, version, dep)
+        published = self.publish("A", 15, 2, [(None, "3.0.0")])
+        self.assertIsNone(published["amended_day"])
+        self.assertIsNone(published["withdrawn_day"])
+        ranges = [{"introduced": "2.0.0", "fixed": None}]
+        amended = self.call("amendments", "A", 15, severity=99, ranges=ranges)["advisory"]
+        self.assertEqual(amended, {**published, "amended_day": 15, "severity": 99, "ranges": ranges})
+        rows = self.call("exposures", day=15)["exposures"]
+        self.assertEqual([(r["deployment_id"], r["opened_day"], r["fix_by"], r["overdue"])
+                          for r in rows], [("d1", 2, 9, True), ("d2", 15, 22, False)])
+        self.call("amendments", "A", 15, ranges=[{"introduced": None, "fixed": None}])
+        self.call("amendments", "A", 16, severity=40)
+        rows = self.call("exposures", day=16)["exposures"]
+        self.assertEqual([(r["opened_day"], r["fix_by"]) for r in rows],
+                         [(15, 105), (2, 92), (15, 105)])
+        self.assertEqual(self.call("summary", day=16)["risk"], 6 * 40)
+
+    def test_flag_since_and_withdrawal_precedence(self):
+        self.call("releases", package="p", version="1.0.0")
+        self.scan(1, "1.0.0")
+        self.publish("a", day=3)
+        self.conflict("before_publication", self.call, "exploited", "a", 9, since=2)
+        self.assertIsNone(self.call("advisory", "a", 3)["advisory"]["exploited_day"])
+        flagged = self.call("exploited", "a", 10, since=3)["advisory"]
+        self.assertEqual(flagged["exploited_day"], 3)
+        self.assertEqual(self.call("summary", day=10)["risk"], 3 * 90 * 10)
+        withdrawn = self.call("withdrawal", "a", 11)["advisory"]
+        self.assertEqual(withdrawn, {**flagged, "withdrawn_day": 11})
+        self.conflict("withdrawn", self.call, "amendments", "a", 11, severity=0)
+        self.conflict("withdrawn", self.call, "withdrawal", "a", 11)
+        self.conflict("withdrawn", self.call, "exploited", "a", 11, since=0)
+        self.scan(12, "1.0.0")
+        self.assertEqual(self.call("summary", day=12)["open_exposures"], 0)
+        self.assertEqual(self.call("advisory", "a", 12)["advisory"], withdrawn)
+
+    def test_acceptance_intervals_reopening_and_exact_days(self):
+        self.call("releases", package="p", version="1.0.0")
+        self.publish("a")
+        pair = {"deployment_id": "d", "advisory_id": "a"}
+        self.conflict("not_exposed", self.call, "acceptances", **pair, until=1)
+        self.scan(0, "1.0.0")
+        self.call("exploited", "a", 0, since=0)
+        self.conflict("not_exposed", self.call, "acceptances", deployment_id="d",
+                      advisory_id="unknown", until=1)
+        for until in (99, 100, 99):
+            self.assertEqual(self.call("acceptances", day=9, **pair, until=until),
+                             {"acceptance": {**pair, "from": 9, "until": until}})
+        self.scan(10, None)
+        self.scan(10, "1.0.0")
+        for day, accepted in ((10, 100), (100, 100), (101, None)):
+            row, = self.call("exposures", day=day)["exposures"]
+            self.assertEqual((row["opened_day"], row["fix_by"], row["accepted_until"]),
+                             (10, 17, accepted))
+            self.assertEqual(row["overdue"], accepted is None)
+            self.assertEqual(self.call("summary", day=day), {
+                "day": day, "open_exposures": 1, "overdue": int(accepted is None),
+                "exploited_open": 1, "risk": 13500 if accepted is None else 0,
+            })
+        huge = 10 ** 30
+        self.call("acceptances", day=huge, **pair, until=huge)
+        self.assertEqual(self.call("exposures", day=huge)["exposures"][0]["accepted_until"], huge)
+        self.assertEqual(self.call("summary", day=huge)["risk"], 0)
+        self.assertEqual(self.call("summary", day=huge + 1)["risk"], 13500)
 
     def test_thresholds_and_scoped_pagination(self):
         self.call("releases", package="p", version="1.0.0")

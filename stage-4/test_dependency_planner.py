@@ -29,7 +29,9 @@ class PlannerTests(unittest.TestCase):
                 version_id TEXT, yanked_day TEXT, requires TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY(ecosystem,package,version_id));
             CREATE TABLE advisories(advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT,
-                ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT);
+                ranges TEXT, severity INTEGER, likelihood INTEGER, published_day TEXT, exploited_day TEXT,
+                amended_day TEXT, withdrawn_day TEXT);
+            CREATE TABLE acceptances(deployment_id TEXT, advisory_id TEXT, start_day TEXT, until_day TEXT);
             CREATE TABLE packages(deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT,
                 PRIMARY KEY(deployment_id,ecosystem,package));
             CREATE TABLE exposures(deployment_id TEXT, advisory_id TEXT, opened_day TEXT,
@@ -51,7 +53,7 @@ class PlannerTests(unittest.TestCase):
     def alert(self, name, fixed=V2, eco="plain", severity=80):
         aid = f"{eco}.{name}"
         ranges = json.dumps([{"introduced": None, "fixed": fixed}])
-        self.db.execute("INSERT INTO advisories VALUES (?,?,?,?,?,0,'0',NULL)",
+        self.db.execute("INSERT INTO advisories VALUES (?,?,?,?,?,0,'0',NULL,NULL,NULL)",
                         (aid, eco, name, ranges, severity))
         self.db.execute("""INSERT INTO exposures
                            SELECT deployment_id,?,'0','30' FROM packages
@@ -159,6 +161,58 @@ class PlannerTests(unittest.TestCase):
         self.db.execute("UPDATE exposures SET fix_by='7' WHERE deployment_id='b'")
         self.assertEqual(upgrades(self.db, 0, 1)[0]["deployment_id"], "a")
         self.assertEqual(upgrades(self.db, 14, 1)[0]["deployment_id"], "b")
+
+    def test_accepted_masks_are_per_deployment_for_both_planners(self):
+        for v in (V1, V2, V3):
+            self.release("p", v, eco="wren")
+        for dep in "abc":
+            self.install(dep, dict(p=V1), eco="wren")
+        self.alert("p", eco="wren", severity=0)
+        self.db.execute("INSERT INTO advisories VALUES ('B','wren','p',?,0,0,'0',NULL,NULL,NULL)",
+                        (json.dumps([{"introduced": None, "fixed": V3}]),))
+        self.db.execute("INSERT INTO exposures SELECT deployment_id,'B','0','180' FROM deployments")
+        self.db.executemany("INSERT INTO acceptances VALUES (?,?,'7','14')",
+                            [("a", "wren.p"), ("b", "B"), ("c", "wren.p"), ("c", "B")])
+        # All releases have the same risk cost. Each root must still close an
+        # unaccepted exposure even when its neighbor has a different mask.
+        for dependencies in (False, True):
+            if dependencies:
+                self.release("unused", V1, req("p"), eco="wren")
+            for day in (7, 14):
+                plan = upgrades(self.db, day, 3)
+                self.assertEqual({u["deployment_id"]: u["version"] for u in plan},
+                                 {"a": V3, "b": V2})
+            for day in (0, 21):
+                self.assertEqual(len(upgrades(self.db, day, 1)), 3)
+
+    def test_accepted_advisory_has_zero_priority_and_withdrawal_cannot_drive_plan(self):
+        for name in ("p", "q"):
+            for v in (V1, V2):
+                self.release(name, v)
+        self.install("d", dict(p=V1, q=V1))
+        self.alert("p", severity=100)
+        self.alert("q", severity=1)
+        self.db.execute("INSERT INTO acceptances VALUES ('d','plain.p','0','42')")
+        self.db.execute("UPDATE advisories SET exploited_day='0' WHERE package='p'")
+        self.assertEqual([x["package"] for x in upgrades(self.db, 42, 2)], ["q"])
+        self.db.execute("UPDATE advisories SET withdrawn_day='42' WHERE package='q'")
+        self.db.execute("DELETE FROM exposures WHERE advisory_id='plain.q'")
+        self.assertEqual(upgrades(self.db, 42, 2), [])
+        self.release("unused", V1, req("p"))
+        self.assertEqual(upgrades(self.db, 42, 2), [])
+        self.assertEqual([x["package"] for x in upgrades(self.db, 49, 2)], ["p"])
+
+    def test_accepted_package_can_still_be_a_required_companion(self):
+        self.release("p", V1)
+        self.release("p", V2, req("q", V2))
+        self.release("q", V1)
+        self.release("q", V2)
+        self.install("d", dict(p=V1, q=V1))
+        self.alert("p")
+        self.alert("q")
+        self.db.execute("INSERT INTO acceptances VALUES ('d','plain.q','0','0')")
+        self.assertEqual(upgrades(self.db, 0, 1), [])
+        self.assertEqual({u["package"] for u in upgrades(self.db, 0, 2)}, {"p", "q"})
 
     def test_small_fleets_against_exhaustive_search(self):
         rng = random.Random(2989)

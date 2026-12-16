@@ -24,7 +24,7 @@ def _affected(version, ranges, ecosystem):
     )
 
 
-def _opening(deployment_id, advisory_id, day, severity):
+def _deadline(day, severity):
     if severity >= 90:
         delay = 7
     elif severity >= 70:
@@ -33,7 +33,11 @@ def _opening(deployment_id, advisory_id, day, severity):
         delay = 90
     else:
         delay = 180
-    return deployment_id, advisory_id, str(day), str(day + delay)
+    return str(day + delay)
+
+
+def _opening(deployment_id, advisory_id, day, severity):
+    return deployment_id, advisory_id, str(day), _deadline(day, severity)
 
 
 _OPEN = """
@@ -106,10 +110,79 @@ def _advisory(db, ident):
         "SELECT * FROM advisories WHERE advisory_id = ?", (ident,)
     ).fetchone())
     result["ranges"] = json.loads(result["ranges"])
-    result["published_day"] = int(result["published_day"])
-    if result["exploited_day"] is not None:
-        result["exploited_day"] = int(result["exploited_day"])
+    for field in ("published_day", "exploited_day", "amended_day", "withdrawn_day"):
+        if result[field] is not None:
+            result[field] = int(result[field])
     return {"advisory": result}
+
+
+def _amend(db, advisory, body, day):
+    ident = advisory["advisory_id"]
+    ecosystem = advisory["ecosystem"]
+    severity = body.get("severity", advisory["severity"])
+    ranges = json.dumps(body.get("ranges", advisory["ranges"]), separators=(",", ":"), sort_keys=True)
+    db.execute(
+        "UPDATE advisories SET ranges = ?, severity = ?, amended_day = ? WHERE advisory_id = ?",
+        (ranges, severity, str(day), ident),
+    )
+    previous = dict(db.execute(
+        "SELECT deployment_id, opened_day FROM exposures WHERE advisory_id = ?", (ident,)
+    ))
+    if "ranges" in body:
+        installed = db.execute(
+            "SELECT deployment_id, version FROM packages WHERE ecosystem = ? AND package = ?",
+            (ecosystem, advisory["package"]),
+        )
+        current = {dep for dep, version in installed if _affected(version, ranges, ecosystem)}
+        db.executemany(
+            "DELETE FROM exposures WHERE deployment_id = ? AND advisory_id = ?",
+            ((dep, ident) for dep in previous.keys() - current),
+        )
+        db.executemany(_OPEN, (
+            _opening(dep, ident, day, severity) for dep in current - previous.keys()
+        ))
+    else:
+        current = previous.keys()
+    # Continuous coverage keeps its first moment even when the severity changes.
+    if severity != advisory["severity"]:
+        db.executemany(
+            "UPDATE exposures SET fix_by = ? WHERE deployment_id = ? AND advisory_id = ?",
+            ((_deadline(int(previous[dep]), severity), dep, ident)
+             for dep in current & previous.keys()),
+        )
+
+
+def _revise(db, op, ident, body, day):
+    advisory = _advisory(db, ident)["advisory"]
+    if advisory["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn")
+    if op == "withdrawal":
+        db.execute("UPDATE advisories SET withdrawn_day = ? WHERE advisory_id = ?", (str(day), ident))
+        db.execute("DELETE FROM exposures WHERE advisory_id = ?", (ident,))
+    elif op == "amendments":
+        _amend(db, advisory, body, day)
+    else:
+        since = body.get("since", day)
+        if since < advisory["published_day"]:
+            raise ApiError(409, "before_publication")
+        if advisory["exploited_day"] is not None:
+            raise ApiError(409, "already_exploited")
+        db.execute("UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?", (str(since), ident))
+    return _advisory(db, ident)
+
+
+def _accept(db, body, day):
+    dep, aid = body["deployment_id"], body["advisory_id"]
+    if not db.execute(
+        "SELECT 1 FROM exposures WHERE deployment_id = ? AND advisory_id = ?", (dep, aid)
+    ).fetchone():
+        raise ApiError(409, "not_exposed")
+    db.execute(
+        "INSERT INTO acceptances(deployment_id, advisory_id, start_day, until_day) VALUES (?,?,?,?)",
+        (dep, aid, str(day), str(body["until"])),
+    )
+    return {"acceptance": {"deployment_id": dep, "advisory_id": aid, "from": day,
+                           "until": body["until"]}}
 
 
 def _scan(db, ident, packages, day):
@@ -141,7 +214,7 @@ def _scan(db, ident, packages, day):
         """SELECT a.advisory_id, a.severity, a.ranges, p.version, p.ecosystem
            FROM packages p JOIN advisories a
              ON a.ecosystem = p.ecosystem AND a.package = p.package
-           WHERE p.deployment_id = ?""",
+           WHERE p.deployment_id = ? AND a.withdrawn_day IS NULL""",
         (ident,),
     )
     current = {
@@ -226,7 +299,8 @@ def _deployment(db, ident):
 
 
 def _exposures(db, query, team_id, day):
-    conditions, params = [], []
+    today = str(day)
+    conditions, params = [], [len(today), today, len(today), today]
     if team_id is not None:
         conditions.append(
             "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = ?)"
@@ -245,7 +319,12 @@ def _exposures(db, query, team_id, day):
     limit = query["limit"]
     rows = db.execute(
         """SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package, p.version,
-                  e.opened_day, e.fix_by, a.exploited_day IS NOT NULL AS exploited
+                  e.opened_day, e.fix_by, a.exploited_day IS NOT NULL AS exploited,
+                  (SELECT until_day FROM acceptances
+                   WHERE deployment_id = e.deployment_id AND advisory_id = e.advisory_id
+                     AND (length(start_day), start_day) <= (?, ?)
+                     AND (length(until_day), until_day) >= (?, ?)
+                   ORDER BY length(until_day) DESC, until_day DESC LIMIT 1) AS accepted_until
            FROM exposures e JOIN advisories a ON a.advisory_id = e.advisory_id
            JOIN packages p ON p.deployment_id = e.deployment_id
                           AND p.ecosystem = a.ecosystem AND p.package = a.package"""
@@ -263,7 +342,9 @@ def _exposures(db, query, team_id, day):
         item["opened_day"] = int(item["opened_day"])
         item["fix_by"] = int(item["fix_by"])
         item["exploited"] = bool(item["exploited"])
-        item["overdue"] = day > item["fix_by"]
+        if item["accepted_until"] is not None:
+            item["accepted_until"] = int(item["accepted_until"])
+        item["overdue"] = item["accepted_until"] is None and day > item["fix_by"]
         items.append(item)
     return {"exposures": items, "has_more": len(rows) > limit}
 
@@ -273,20 +354,25 @@ def _summary(db, day):
     # A non-null exploited_day is always at or before the current accepted day.
     today = str(day)
     totals = db.execute(
-        """WITH weights AS (
-               SELECT (length(e.fix_by), e.fix_by) < (?, ?) AS late,
+        """WITH accepted AS (
+               SELECT DISTINCT deployment_id, advisory_id FROM acceptances
+               WHERE (length(start_day), start_day) <= (:digits, :today)
+                 AND (length(until_day), until_day) >= (:digits, :today)
+           ), weights AS (
+               SELECT c.advisory_id IS NULL AND (length(e.fix_by), e.fix_by) < (:digits, :today) AS late,
                       a.exploited_day IS NOT NULL AS exploited,
-                      d.criticality * a.severity AS base
+                      CASE WHEN c.advisory_id IS NULL THEN d.criticality * a.severity ELSE 0 END AS base
                FROM exposures e
                JOIN deployments d ON d.deployment_id = e.deployment_id
                JOIN advisories a ON a.advisory_id = e.advisory_id
+               LEFT JOIN accepted c ON c.deployment_id = e.deployment_id AND c.advisory_id = e.advisory_id
            )
            SELECT count(*) AS open_exposures, coalesce(sum(late), 0) AS overdue,
                   coalesce(sum(exploited), 0) AS exploited_open,
                   coalesce(sum(base * CASE WHEN exploited THEN 10 ELSE 1 END
                                     * CASE WHEN late THEN 5 ELSE 1 END), 0) AS risk
            FROM weights""",
-        (len(today), today),
+        {"digits": len(today), "today": today},
     ).fetchone()
     return {"day": day, **totals}
 
@@ -300,15 +386,10 @@ def execute(db, op, ident, body, query, team_id, day):
     if op == "advisories":
         _publish(db, body, day)
         return 201, _advisory(db, body["advisory_id"])
-    if op == "exploited":
-        changed = db.execute(
-            """UPDATE advisories SET exploited_day = ?
-               WHERE advisory_id = ? AND exploited_day IS NULL""",
-            (str(day), ident),
-        )
-        if not changed.rowcount:
-            raise ApiError(409, "already_exploited")
-        return 200, _advisory(db, ident)
+    if op in ("amendments", "withdrawal", "exploited"):
+        return 200, _revise(db, op, ident, body, day)
+    if op == "acceptances":
+        return 201, _accept(db, body, day)
     if op == "advisory":
         return 200, _advisory(db, ident)
     if op == "scans":

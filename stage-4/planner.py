@@ -8,6 +8,21 @@ from itertools import accumulate
 from common import version_key
 
 
+def accepted_advisories(db, day, owners):
+    """Group active acceptances by deployment and full package identity."""
+    today = str(day)
+    active = defaultdict(set)
+    for dep, aid in db.execute(
+        """SELECT deployment_id, advisory_id FROM acceptances
+           WHERE (length(start_day), start_day) <= (:digits, :today)
+             AND (length(until_day), until_day) >= (:digits, :today)""",
+        {"digits": len(today), "today": today},
+    ):
+        if aid in owners:
+            active[dep, owners[aid]].add(aid)
+    return {key: frozenset(ids) for key, ids in active.items()}
+
+
 class Targets:
     """Index each advisory's union of ranges over the sorted releases of one package."""
 
@@ -26,7 +41,9 @@ class Targets:
         costs = [0] * (n + 1)
         self.intervals = {}
         self.weights = {}
+        self.bits = {}
         for k, (aid, ranges, severity, exploited, likelihood) in enumerate(advisories):
+            self.bits[aid] = 1 << k
             spans = []
             for r in json.loads(ranges):
                 lo, hi = r["introduced"], r["fixed"]
@@ -58,18 +75,24 @@ class Targets:
         self.costs = list(accumulate(costs[:-1]))
         self.cache = {}
 
-    def choose(self, current, wait, penalties, purchased=None):
+    def active_mask(self, index, accepted):
+        active = self.masks[index]
+        for aid in accepted:
+            active &= ~self.bits[aid]
+        return active
+
+    def choose(self, current, wait, penalties, purchased=None, accepted=frozenset()):
         # A still-affected upgrade retains the existing deadline. New exposures
         # cannot become overdue before the next window (at most seven days).
         index = self.index[version_key(current, self.ecosystem)]
-        active = self.masks[index]
+        active = self.active_mask(index, accepted)
         if not active or index == len(self.versions) - 1:
             return None
         # All deployments with the same deadline profile share an ordered
         # target list, even when they run different versions of this package.
-        signature = wait, tuple(penalties)
+        signature = wait, tuple(penalties), accepted
         if signature not in self.cache:
-            self.cache[signature] = self._rank(wait, penalties)
+            self.cache[signature] = self._rank(wait, penalties, accepted)
         costs, order = self.cache[signature]
         for i in order:
             if (i > index and active & ~self.masks[i]
@@ -77,9 +100,18 @@ class Targets:
                 return costs[index] - costs[i], self.versions[i]
         return None
 
-    def _rank(self, wait, penalties):
+    def _rank(self, wait, penalties, accepted):
         extra = [0] * (len(self.versions) + 1)
+        # Cancel the accepted advisory's base cost on all covered versions,
+        # including a potential target that would reintroduce the exposure.
+        for aid in accepted:
+            discount = wait * self.weights[aid]
+            for start, stop in self.intervals[aid]:
+                extra[start] -= discount
+                extra[stop] += discount
         for aid, late_days in penalties:
+            if aid in accepted:
+                continue
             penalty = 4 * late_days * self.weights[aid]
             for start, stop in self.intervals[aid]:
                 extra[start] += penalty
@@ -113,7 +145,7 @@ def upgrades(db, day, slots):
     affected_package = {}
     for eco, name, aid, ranges, severity, exploited, likelihood in db.execute(
         "SELECT ecosystem, package, advisory_id, ranges, severity, exploited_day IS NOT NULL, "
-        "likelihood FROM advisories"
+        "likelihood FROM advisories WHERE withdrawn_day IS NULL"
     ):
         advisories[eco, name].append((aid, ranges, severity, exploited, likelihood))
         affected_package[aid] = (eco, name)
@@ -121,6 +153,7 @@ def upgrades(db, day, slots):
                if len(versions[p]) > 1}
     if not targets:
         return []
+    accepted = accepted_advisories(db, day, affected_package)
 
     # Only deadlines reached before the next possible window need adjustments.
     penalties = defaultdict(list)
@@ -129,7 +162,7 @@ def upgrades(db, day, slots):
         """SELECT deployment_id, advisory_id, fix_by FROM exposures
            WHERE (length(fix_by), fix_by) < (?, ?)""", (len(horizon), horizon)
     ):
-        package = affected_package[aid]
+        package = affected_package.get(aid)
         if dep in available and package in targets:
             wait = available[dep][1]
             late = min(wait, day + wait - 1 - int(fix_by))
@@ -144,7 +177,8 @@ def upgrades(db, day, slots):
         if dep not in available or package not in targets:
             continue
         criticality, wait = available[dep]
-        choice = targets[package].choose(current, wait, penalties.get((dep, package), ()))
+        choice = targets[package].choose(current, wait, penalties.get((dep, package), ()),
+                                         accepted=accepted.get((dep, package), frozenset()))
         if choice is not None:
             gain, version = choice
             slot = (eco, name, version, dep if eco == "plain" else "")
@@ -180,7 +214,8 @@ def upgrades(db, day, slots):
             continue
         for dep, current, _ in sorted(groups[slot]):
             choice = targets[package].choose(current, available[dep][1],
-                                             penalties.get((dep, package), ()), selected[package])
+                                             penalties.get((dep, package), ()), selected[package],
+                                             accepted.get((dep, package), frozenset()))
             if choice is not None and choice[0] >= 0:
                 add(dep, eco, name, choice[1])
     return result

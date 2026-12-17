@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\D\\Starfield Hackathon\\exposure-stage1\\result",
+  "sessions": 4,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 1041956,
+      "cache_write": 0,
+      "cache_read": 38465419,
+      "output": 152978,
+      "first": "2026-12-16T19:25:32.488Z",
+      "last": "2026-12-16T22:04:03.101Z",
+      "sessions": 3
+    },
+    "gpt-6.2-sol": {
+      "input": 229842,
+      "cache_write": 0,
+      "cache_read": 7725425,
+      "output": 48862,
+      "first": "2026-12-16T19:27:08.863Z",
+      "last": "2026-12-16T21:50:15.324Z",
+      "sessions": 1
+    }
+  }
+}

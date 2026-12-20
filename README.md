@@ -1,4 +1,4 @@
-# Exposure
+# Fleet Exposure Planner
 
 Exposure turns a fleet's software inventory and published security advisories into daily patch recommendations. It shows which deployments are affected, when they should be fixed, and which upgrades fit the available maintenance slots.
 
@@ -6,6 +6,8 @@ Exposure turns a fleet's software inventory and published security advisories in
 **Solo participant:** Waseem Abu Esaid
 
 Four Codex seats in Band Desktop built the service. Two builders handled separate parts of each stage, a lead integrated their work, and an independent reviewer checked the exact commit. In Stage 1, the reviewer caught a retry bug after all eight published checks passed. The lead fixed it, and the reviewer verified the fix after restart and state transfer. [How the factory worked](FACTORY.md)
+
+[View the presentation (PDF)](submission/Fleet-Exposure-Planner.pdf) · [Download the narrated demo (MP4, 2:39)](submission/Fleet-Exposure-Planner.mp4?raw=true)
 
 ## Stage results
 

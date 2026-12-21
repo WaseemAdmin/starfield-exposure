@@ -40,4 +40,6 @@ That review policy caught a real defect in Exposure Stage 1. The published suite
 
 The accompanying `usage.json` reports uncached input, cached input, cache writes and output tokens from the Codex sessions attached to this room. The account's Codex entitlement records token totals and timestamps. Room elapsed time runs from the first seat message to the last and includes the pause between Stage 1 and Stage 2.
 
-The Band room elapsed time was **2 h 41 min**. The export contains 1338 agent events. The Sol token usage corresponds to **$1.72** at the event harness rates. The event pricing table lists Astra 6.3 as unpriced. [Event token rates](https://github.com/band-ai/starfield-buildathon-2026/blob/eaa253c6a54a2c5bb65bc094519f5508f76f1979/harness/usage.py)
+The Band room elapsed time was **2 h 41 min**. The export contains 1,338 agent events.
+
+The four sessions would cost an estimated **$31.56** at OpenAI's Standard API rates. The three GPT-6.3 Astra sessions account for **$29.84**, and the GPT-6.2 Sol session accounts for **$1.72**. The estimate uses the recorded token counts across all four stages. [Cost calculation and pricing sources](MODEL-COSTS.md)

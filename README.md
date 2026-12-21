@@ -47,7 +47,7 @@ python -m harness run --track exposure --repo /path/to/exposure --all --mode iso
 - [FACTORY.md](FACTORY.md) explains the four roles, the commit and verification broker, and the review loop.
 - [Mandates](mandates/) give each seat's role, harness, and model.
 - [room.json](room.json) contains the full BAND room export from the four-stage run.
-- [usage.json](usage.json) records model usage for the four sessions. The measured Sol estimate is $1.72 at event rates. Astra 6.3 has no rate in the event table.
+- [usage.json](usage.json) records token usage for the four sessions. At OpenAI's Standard API rates, the estimated total is **$31.56** ($29.84 for Astra and $1.72 for Sol). [Cost calculation](MODEL-COSTS.md)
 
 ## License
 
